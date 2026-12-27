@@ -1,0 +1,13 @@
+[Unit]
+Description=Agente do dia
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+EnvironmentFile=/opt/agente-do-dia/config.env
+ExecStart=/opt/agente-do-dia/venv/bin/python /opt/agente-do-dia/agente.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

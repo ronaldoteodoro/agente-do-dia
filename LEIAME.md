@@ -1,0 +1,52 @@
+# Agente do dia
+
+Tarefas e rotinas pelo Telegram, compromissos da Google Agenda e, às 7h, o resumo do dia na impressora térmica.
+
+## 1. Impressora no Proxmox
+
+Ligue a impressora por USB em um nó e, no shell desse nó, confira:
+
+    ls -l /dev/usb/lp0
+
+Se não aparecer, rode `modprobe usblp` e olhe de novo.
+
+Crie um container Debian (1 núcleo, 512 MB e 4 GB bastam) no mesmo nó e passe a impressora para ele, trocando 120 pelo número do container:
+
+    pct set 120 --dev0 /dev/usb/lp0,mode=0666
+    pct reboot 120
+
+A opção `--dev0` precisa de Proxmox 8.2 ou mais novo. O container tem de ficar no nó da impressora, então não o deixe migrar pelo HA. Deixe a impressora ligada quando o container iniciar.
+
+## 2. Instalar
+
+Copie esta pasta para o container e rode como root:
+
+    bash instalar.sh
+
+## 3. Configurar
+
+Edite `/opt/agente-do-dia/config.env`:
+
+- **Telegram:** crie um bot com o @BotFather e cole o token.
+- **Claude:** cole uma chave de API.
+- **Google Agenda:** no computador, abra as configurações da agenda, procure "Integrar agenda" e copie o "Endereço secreto no formato iCal". Quem tiver esse endereço lê sua agenda, então trate-o como senha.
+- **Papel:** `COLUNAS=32` para 58 mm ou `48` para 80 mm.
+
+Reinicie, mande "oi" ao bot e copie o número que ele responder para `TELEGRAM_CHAT_ID`. Reinicie de novo. Depois disso, o bot ignora qualquer outra pessoa.
+
+    systemctl restart agente-do-dia
+
+## 4. Testar
+
+    agente previa      # mostra o cupom na tela
+    agente imprimir    # imprime agora
+    journalctl -u agente-do-dia -f
+
+## Se algo falhar
+
+- **Impressora fora do ar às 7h:** o resumo vai para o Telegram e a impressão é tentada a cada 5 minutos até 12h.
+- **Acabou o papel:** algumas impressoras aceitam os dados mesmo assim. Troque o papel e mande /imprimir.
+- **API do Claude fora do ar:** o cupom sai sem a frase de abertura; use /add para criar tarefas.
+- **Google fora do ar:** usa a última cópia da agenda e avisa no cupom.
+
+Backup: copie `/var/lib/agente-do-dia/agente.db`.
