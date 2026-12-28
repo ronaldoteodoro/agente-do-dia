@@ -252,7 +252,10 @@ def tspl(paginas):
 
 
 def imprimir(linhas):
-    dados = tspl(desenhar(linhas + [("texto", "")] * 3))
+    avanco = Image.new("1", (LARGURA_MM * PONTOS_MM, int(E("AVANCO_MM", "15")) * PONTOS_MM), 1)
+    # a impressora pode ignorar espaço vazio no fim; este tracinho a obriga a avançar
+    ImageDraw.Draw(avanco).line((180, avanco.height - 2, 204, avanco.height - 2), fill=0, width=2)
+    dados = tspl(desenhar(linhas) + [avanco])
     if not Path(IMPRESSORA).exists():
         raise RuntimeError(f"impressora não encontrada em {IMPRESSORA}")
     # processo separado: sem papel, a escrita pode travar, e o limite de tempo evita parar o bot
