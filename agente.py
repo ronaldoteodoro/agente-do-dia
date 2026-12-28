@@ -6,6 +6,7 @@ Uso:
   agente.py previa       mostra o cupom de hoje na tela
   agente.py imprimir     imprime o cupom de hoje agora
   agente.py trello       confere a conexão com o Trello, sem mudar nada
+  agente.py versao       mostra a versão instalada
 """
 import json
 import os
@@ -25,6 +26,8 @@ import recurring_ical_events
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
+VERSAO = "7"
+
 E = os.environ.get
 FUSO = ZoneInfo(E("FUSO", "America/Sao_Paulo"))
 PASTA = Path(E("PASTA_DADOS", "./dados"))
@@ -39,7 +42,8 @@ PONTOS_MM = 8  # 203 dpi
 LARGURA_MM = int(E("LARGURA_MM", "48"))  # área impressa em papel de 58 mm
 MARGEM_MM = int(E("MARGEM_MM", "0"))     # empurra a impressão para a direita
 DENSIDADE = int(E("DENSIDADE", "8"))     # 0 (claro) a 15 (escuro)
-FONTE = E("FONTE", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono")
+FONTES = E("PASTA_FONTES", "/usr/share/fonts/truetype/dejavu") + "/"
+FONTE_TAREFA = int(E("FONTE_TAREFA", "32"))  # altura da letra em pontos; 8 pontos = 1 mm
 TRELLO_CHAVE = E("TRELLO_CHAVE", "")
 TRELLO_TOKEN = E("TRELLO_TOKEN", "")
 TRELLO_QUADRO = E("TRELLO_QUADRO", "")
@@ -316,21 +320,27 @@ def montar_dia(db, dia):
     hoje = [t for t in abertas if t["data"] == d]
     com_hora = [(e["hora"], e["titulo"], e["local"], False) for e in eventos if e["hora"]]
     com_hora += [(x["hora"], x["titulo"], "", True) for x in [*hoje, *rotinas] if x["hora"]]
+
+    def venceu(t):
+        return f"venceu {t['data'][8:]}/{t['data'][5:7]}" + (f" {t['hora']}" if t["hora"] else "")
+
     return {
         "dia": dia,
         "dia_inteiro": [e["titulo"] for e in eventos if not e["hora"]],
         "horarios": sorted(com_hora, key=lambda x: x[0]),
-        "rotina": [r["titulo"] for r in rotinas if not r["hora"]],
-        "tarefas": [("! " if t["prioridade"] else "") + t["titulo"] for t in hoje if not t["hora"]],
-        "atrasadas": [f"{t['titulo']} ({t['data'][8:]}/{t['data'][5:7]})"
-                      for t in abertas if t["data"] and t["data"] < d],
-        "sem_data": [t["titulo"] for t in abertas if not t["data"]],
+        # (o que vai ao lado da checkbox, nome)
+        "rotina": [("sem horário", r["titulo"]) for r in rotinas if not r["hora"]],
+        "tarefas": [("IMPORTANTE" if t["prioridade"] else "sem horário", t["titulo"])
+                    for t in hoje if not t["hora"]],
+        "atrasadas": [(venceu(t), t["titulo"]) for t in abertas if t["data"] and t["data"] < d],
+        "sem_data": [("sem data", t["titulo"]) for t in abertas if not t["data"]],
         "avisos": avisos,
     }
 
 
 def linhas_cupom(r, frase="", col=COLUNAS):
-    """Lista de (estilo, texto); estilo: titulo, secao ou texto."""
+    """Lista de (estilo, texto). Cada tarefa ocupa duas linhas:
+    "item" traz a checkbox e o horário; "nome" traz o título, em letra maior."""
     out = []
 
     def item(prefixo, texto):
@@ -338,11 +348,11 @@ def linhas_cupom(r, frase="", col=COLUNAS):
                                subsequent_indent=" " * len(prefixo)):
             out.append(("texto", l))
 
-    def secao(nome, itens, prefixo="[ ] "):
+    def secao(nome, itens):
         if itens:
             out.extend([("texto", ""), ("secao", nome)])
-            for i in itens:
-                item(prefixo, i)
+            for ao_lado, titulo in itens:
+                out.extend([("item", "[ ] " + ao_lado), ("nome", titulo)])
 
     d = r["dia"]
     out.append(("titulo", DIAS[d.weekday()].upper()))
@@ -350,19 +360,22 @@ def linhas_cupom(r, frase="", col=COLUNAS):
     if frase:
         out.append(("texto", ""))
         item("", frase)
-    secao("DIA INTEIRO", r["dia_inteiro"], "* ")
+    if r["dia_inteiro"]:
+        out.extend([("texto", ""), ("secao", "DIA INTEIRO")])
+        out.extend(("nome", x) for x in r["dia_inteiro"])
     if r["horarios"]:
         out.extend([("texto", ""), ("secao", "HORA MARCADA")])
         for hora, titulo, local, marcavel in r["horarios"]:
-            item(f"{hora} " + ("[ ] " if marcavel else ""), titulo)
+            out.extend([("item", ("[ ] " if marcavel else "") + hora + ("" if marcavel else " agenda")),
+                        ("nome", titulo)])
             if local:
-                item("      @ ", local)
+                item("@ ", local)
     secao("ROTINA", r["rotina"])
     secao("TAREFAS", r["tarefas"])
     secao("ATRASADAS", r["atrasadas"])
     secao("SEM DATA", r["sem_data"][:5])
     if len(r["sem_data"]) > 5:
-        item("    ", f"+{len(r['sem_data']) - 5} no Telegram")
+        item("", f"+{len(r['sem_data']) - 5} no Telegram")
     if not any(r[k] for k in ("dia_inteiro", "horarios", "rotina", "tarefas",
                               "atrasadas", "sem_data")):
         out.extend([("texto", ""), ("texto", "Nada marcado para hoje.")])
@@ -371,7 +384,8 @@ def linhas_cupom(r, frase="", col=COLUNAS):
         for a in r["avisos"]:
             item("(!) ", a)
     out.extend([("texto", ""), ("secao", "NOTAS")])
-    out.extend([("texto", "_" * col)] * 3)
+    for _ in range(3):
+        out.extend([("texto", ""), ("texto", "_" * col)])
     return out
 
 
@@ -388,9 +402,34 @@ def desenhar(linhas):
     """Desenha o cupom em imagens de até 100 mm, sem cortar linhas ao meio."""
     larg = LARGURA_MM * PONTOS_MM
     corpo = int(larg / COLUNAS / 0.602)  # largura de um caractere da DejaVu Sans Mono
-    fontes = {"titulo": ImageFont.truetype(FONTE + "-Bold.ttf", corpo * 2),
-              "secao": ImageFont.truetype(FONTE + "-Bold.ttf", corpo),
-              "texto": ImageFont.truetype(FONTE + ".ttf", corpo)}
+
+    def fonte_de(nome, tam):
+        return ImageFont.truetype(FONTES + nome + ".ttf", tam)
+
+    fontes = {"titulo": fonte_de("DejaVuSans-Bold", 42),
+              "secao": fonte_de("DejaVuSans-Bold", 24),
+              "item": fonte_de("DejaVuSans-Bold", FONTE_TAREFA),
+              "nome": fonte_de("DejaVuSans", FONTE_TAREFA),
+              "texto": fonte_de("DejaVuSansMono", corpo)}
+
+    def quebrar(texto, fonte):
+        """Quebra pela largura real em pontos, partindo palavras que não cabem sozinhas."""
+        saida, atual = [], ""
+        for palavra in texto.split():
+            if atual and fonte.getlength(atual + " " + palavra) <= larg:
+                atual += " " + palavra
+                continue
+            if atual:
+                saida.append(atual)
+            while fonte.getlength(palavra) > larg:
+                n = len(palavra)
+                while fonte.getlength(palavra[:n]) > larg:
+                    n -= 1
+                saida.append(palavra[:n])
+                palavra = palavra[n:]
+            atual = palavra
+        return saida + [atual]
+
     paginas, img, y = [], None, 0
     maximo = 100 * PONTOS_MM
 
@@ -398,18 +437,36 @@ def desenhar(linhas):
         if img:
             paginas.append(img.crop((0, 0, larg, -(-y // PONTOS_MM) * PONTOS_MM)))
 
+    prontas = []
     for estilo, t in linhas:
         # emojis não existem na fonte
         t = "".join(c for c in t if unicodedata.category(c) not in ("So", "Cs", "Cn", "Cf")
                     and c != "\ufe0f").rstrip()
+        prontas += [(estilo, x) for x in quebrar(t, fontes[estilo])] if estilo == "nome" else [(estilo, t)]
+    for i, (estilo, t) in enumerate(prontas):
         fonte = fontes[estilo]
-        altura = int(fonte.size * 1.3)
+        altura = int(fonte.size * 1.25)
+        seguinte = prontas[i + 1][0] if i + 1 < len(prontas) else ""
+        local = seguinte == "texto" and prontas[i + 1][1].startswith("@ ")
+        if (estilo == "nome" and seguinte != "nome" and not local) or \
+                (estilo == "texto" and t and seguinte == "item"):
+            altura += 10  # respiro entre tarefas
+        if estilo == "secao":
+            altura += 10
         if img is None or y + altura > maximo:
             fechar()
             img, y = Image.new("1", (larg, maximo), 1), 0
             d = ImageDraw.Draw(img)
+            d.fontmode = "1"  # sem suavização: a térmica só tem preto e branco
         x = (larg - d.textlength(t, font=fonte)) / 2 if estilo == "titulo" else 0
-        if set(t) == {"_"}:
+        if estilo == "secao":
+            d.line((0, y + 32, larg, y + 32), fill=0, width=3)
+        if estilo == "item" and t.startswith("[ ]"):
+            lado = int(FONTE_TAREFA * 0.85)
+            topo = y + int(FONTE_TAREFA * 0.18)
+            d.rectangle((1, topo, 1 + lado, topo + lado), outline=0, width=3)
+            t, x = t[4:], lado + 14
+        if t and set(t) == {"_"}:
             d.line((0, y + altura - 3, larg, y + altura - 3), fill=0, width=2)
         else:
             d.text((x, y), t, font=fonte, fill=0)
@@ -714,7 +771,7 @@ def talvez_imprimir(db):
 def servico(db):
     if not TOKEN:
         sys.exit("Falta TELEGRAM_TOKEN no config.env")
-    log("agente no ar; resumo às", HORA)
+    log(f"agente v{VERSAO} no ar; resumo às", HORA)
     while True:
         sincronizar(db, espera=60)
         try:
@@ -741,8 +798,11 @@ def servico(db):
 
 
 if __name__ == "__main__":
-    banco = abrir_banco()
     acao = sys.argv[1] if len(sys.argv) > 1 else "servico"
+    if acao == "versao":
+        print(f"agente-do-dia v{VERSAO}")
+        sys.exit()
+    banco = abrir_banco()
     if acao == "previa":
         print(como_texto(gerar(banco)))
     elif acao == "imprimir":

@@ -25,4 +25,5 @@ chmod +x /usr/local/bin/agente
 systemctl daemon-reload
 systemctl enable agente-do-dia
 systemctl try-restart agente-do-dia
+/usr/local/bin/agente versao
 echo "Pronto. Edite /opt/agente-do-dia/config.env e rode: systemctl restart agente-do-dia"
