@@ -1,5 +1,8 @@
 # segredos e dados pessoais
 config.env
+*.old
+*.bkp
+*.bak
 *.db
 *.ics
 dados/
