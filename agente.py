@@ -5,6 +5,7 @@ Uso:
   agente.py              roda o serviço (bot + impressão no horário)
   agente.py previa       mostra o cupom de hoje na tela
   agente.py imprimir     imprime o cupom de hoje agora
+  agente.py trello       confere a conexão com o Trello, sem mudar nada
 """
 import json
 import os
@@ -39,6 +40,11 @@ LARGURA_MM = int(E("LARGURA_MM", "48"))  # área impressa em papel de 58 mm
 MARGEM_MM = int(E("MARGEM_MM", "0"))     # empurra a impressão para a direita
 DENSIDADE = int(E("DENSIDADE", "8"))     # 0 (claro) a 15 (escuro)
 FONTE = E("FONTE", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono")
+TRELLO_CHAVE = E("TRELLO_CHAVE", "")
+TRELLO_TOKEN = E("TRELLO_TOKEN", "")
+TRELLO_QUADRO = E("TRELLO_QUADRO", "")
+LISTA_NOVAS = E("TRELLO_LISTA_NOVAS", "A fazer")
+LISTA_FEITO = E("TRELLO_LISTA_FEITO", "Feito")
 HORA = E("HORA_RESUMO", "07:00")
 HORA_LIMITE = E("HORA_LIMITE", "12:00")  # se o servidor ligar depois disso, não imprime sozinho
 
@@ -70,7 +76,12 @@ def abrir_banco():
         CREATE TABLE IF NOT EXISTS rotina_feita(
             rotina_id INTEGER, data TEXT, PRIMARY KEY(rotina_id, data));
         CREATE TABLE IF NOT EXISTS meta(chave TEXT PRIMARY KEY, valor TEXT);
+        CREATE TABLE IF NOT EXISTS trello_arquivar(card_id TEXT PRIMARY KEY);
     """)
+    if "card_id" not in [c["name"] for c in db.execute("PRAGMA table_info(tarefas)")]:
+        db.execute("ALTER TABLE tarefas ADD COLUMN card_id TEXT")
+        # sujo=1: mudou aqui e ainda não foi para o Trello
+        db.execute("ALTER TABLE tarefas ADD COLUMN sujo INTEGER NOT NULL DEFAULT 1")
     return db
 
 
@@ -123,11 +134,113 @@ def compromissos(dia):
     return sorted(eventos, key=lambda e: e["hora"] or ""), avisos
 
 
+# ---------------------------------------------------------------- Trello
+
+def trello(metodo, caminho, **dados):
+    # credenciais no cabeçalho, para não aparecerem em URL nem em log
+    r = requests.request(metodo, "https://api.trello.com/1/" + caminho, timeout=10,
+                         headers={"Authorization": f'OAuth oauth_consumer_key="{TRELLO_CHAVE}", '
+                                                   f'oauth_token="{TRELLO_TOKEN}"'},
+                         **({"params": dados} if metodo == "GET" else {"json": dados}))
+    if r.status_code == 404 and metodo == "PUT":
+        return None  # cartão excluído no Trello
+    if not r.ok:
+        raise RuntimeError(f"Trello respondeu {r.status_code}")
+    return r.json()
+
+
+def trello_listas():
+    m = re.search(r"/b/([^/]+)", TRELLO_QUADRO)
+    quadro = m[1] if m else TRELLO_QUADRO.strip()
+    listas = {l["name"].strip().lower(): l["id"]
+              for l in trello("GET", f"boards/{quadro}/lists", filter="open", fields="name")}
+    ids = []
+    for nome in (LISTA_NOVAS, LISTA_FEITO):
+        if nome.strip().lower() not in listas:
+            raise RuntimeError(f'lista "{nome}" não existe no quadro. Listas: {", ".join(listas)}')
+        ids.append(listas[nome.strip().lower()])
+    return quadro, *ids
+
+
+def para_due(data, hora):
+    """O Trello sempre guarda hora; 23:59 representa tarefa só com data."""
+    if not data:
+        return None
+    return datetime.fromisoformat(f"{data}T{hora or '23:59'}").replace(tzinfo=FUSO).isoformat()
+
+
+def de_due(due):
+    if not due:
+        return None, None
+    d = datetime.fromisoformat(due.replace("Z", "+00:00")).astimezone(FUSO)
+    hora = d.strftime("%H:%M")
+    return d.date().isoformat(), None if hora == "23:59" else hora
+
+
+def sincronizar_trello(db):
+    quadro, novas, feito = trello_listas()
+    # 1. envia o que mudou aqui
+    for a in db.execute("SELECT card_id FROM trello_arquivar").fetchall():
+        trello("PUT", f"cards/{a['card_id']}", closed=True)
+        db.execute("DELETE FROM trello_arquivar WHERE card_id=?", (a["card_id"],))
+    for t in db.execute("SELECT * FROM tarefas WHERE sujo AND "
+                        "(card_id IS NOT NULL OR feita_em IS NULL)").fetchall():
+        campos = {"name": t["titulo"], "due": para_due(t["data"], t["hora"]),
+                  "dueComplete": bool(t["feita_em"])}
+        if not t["card_id"]:
+            c = trello("POST", "cards", idList=novas, pos="bottom", **campos)
+            db.execute("UPDATE tarefas SET card_id=?, sujo=0 WHERE id=?", (c["id"], t["id"]))
+            continue
+        if t["feita_em"]:
+            campos["idList"] = feito
+        trello("PUT", f"cards/{t['card_id']}", **campos)
+        db.execute("UPDATE tarefas SET sujo=0 WHERE id=?", (t["id"],))
+    # 2. traz o que mudou lá
+    cards = {c["id"]: c for c in trello("GET", f"boards/{quadro}/cards", filter="visible",
+                                        fields="name,due,dueComplete,idList")}
+    ligadas = {t["card_id"]: t for t in db.execute("SELECT * FROM tarefas WHERE card_id IS NOT NULL")}
+    for cid, c in cards.items():
+        data, hora = de_due(c.get("due"))
+        pronta = c.get("dueComplete") or c["idList"] == feito
+        t = ligadas.get(cid)
+        if t:
+            feita = (t["feita_em"] or agora().isoformat()) if pronta else None
+            if (t["titulo"], t["data"], t["hora"], t["feita_em"]) != (c["name"], data, hora, feita):
+                db.execute("UPDATE tarefas SET titulo=?,data=?,hora=?,feita_em=? WHERE id=?",
+                           (c["name"], data, hora, feita, t["id"]))
+        elif c["idList"] == novas and not pronta:
+            db.execute("INSERT INTO tarefas(titulo,data,hora,criada_em,card_id,sujo) VALUES(?,?,?,?,?,0)",
+                       (c["name"], data, hora, agora().isoformat(), cid))
+    if len(cards) < 1000:  # limite de cartões por resposta; acima dele, ausência não prova nada
+        for cid, t in ligadas.items():
+            if cid not in cards and not t["feita_em"]:  # arquivado ou excluído no Trello
+                db.execute("UPDATE tarefas SET feita_em=? WHERE id=?", (agora().isoformat(), t["id"]))
+
+
+def sincronizar(db, espera=0):
+    """Nunca derruba o agente: o que falhar fica marcado e vai na próxima vez."""
+    if not (TRELLO_CHAVE and TRELLO_TOKEN and TRELLO_QUADRO):
+        return
+    if time.time() - float(meta(db, "trello_em") or 0) < espera:
+        return
+    meta(db, "trello_em", time.time())
+    try:
+        sincronizar_trello(db)
+        meta(db, "trello_erro", "")
+    except Exception as e:
+        erro = str(e) if isinstance(e, RuntimeError) else type(e).__name__
+        if meta(db, "trello_erro") != erro:
+            log("Trello falhou:", erro)
+        meta(db, "trello_erro", erro)
+
+
 # ---------------------------------------------------------------- resumo
 
 def montar_dia(db, dia):
     d = dia.isoformat()
     eventos, avisos = compromissos(dia)
+    if meta(db, "trello_erro"):
+        avisos.append("Trello sem sincronizar")
     rotinas = db.execute(
         """SELECT * FROM rotinas r WHERE instr(dias, ?) AND NOT EXISTS
            (SELECT 1 FROM rotina_feita f WHERE f.rotina_id=r.id AND f.data=?)
@@ -347,7 +460,7 @@ def executar(db, nome, a):
         return f"🔁 {a['titulo']} ({rot}{' às ' + hora if hora else ''})"
     if nome == "concluir_tarefa":
         t = achar("tarefas")
-        db.execute("UPDATE tarefas SET feita_em=? WHERE id=?", (agora().isoformat(), t["id"]))
+        db.execute("UPDATE tarefas SET feita_em=?, sujo=1 WHERE id=?", (agora().isoformat(), t["id"]))
         return f"✅ {t['titulo']}"
     if nome == "concluir_rotina":
         t = achar("rotinas")
@@ -356,11 +469,13 @@ def executar(db, nome, a):
     if nome == "reagendar_tarefa":
         t = achar("tarefas")
         data, hora = validar_data(a["data"]), validar_hora(a.get("hora")) or t["hora"]
-        db.execute("UPDATE tarefas SET data=?, hora=? WHERE id=?", (data, hora, t["id"]))
+        db.execute("UPDATE tarefas SET data=?, hora=?, sujo=1 WHERE id=?", (data, hora, t["id"]))
         return f"📅 {t['titulo']} → {quando(data, hora)}"
     if nome in ("remover_tarefa", "remover_rotina"):
         tabela = nome.split("_")[1] + "s"
         t = achar(tabela)
+        if tabela == "tarefas" and t["card_id"]:
+            db.execute("INSERT OR IGNORE INTO trello_arquivar VALUES(?)", (t["card_id"],))
         db.execute(f"DELETE FROM {tabela} WHERE id=?", (t["id"],))
         return f"🗑 {t['titulo']}"
     raise ValueError("ação desconhecida")
@@ -478,6 +593,7 @@ def tratar_update(db, u):
                 aviso = str(e)
             tg("answerCallbackQuery", callback_query_id=q["id"], text=aviso[:190])
             tg("editMessageText", chat_id=CHAT, message_id=q["message"]["message_id"], **painel(db))
+            sincronizar(db)
         return
     msg = u.get("message") or {}
     if not msg.get("text"):
@@ -487,7 +603,13 @@ def tratar_update(db, u):
         tg("sendMessage", chat_id=remetente,
            text=f"Seu TELEGRAM_CHAT_ID é {remetente}. Coloque no config.env e reinicie.")
     elif remetente == CHAT:
-        tratar_mensagem(db, msg["text"])
+        if msg["text"].startswith(("/hoje", "/imprimir")):
+            sincronizar(db)
+        try:
+            tratar_mensagem(db, msg["text"])
+        finally:
+            if not msg["text"].startswith("/") or msg["text"].startswith("/add"):
+                sincronizar(db)
 
 
 # ---------------------------------------------------------------- serviço
@@ -501,6 +623,7 @@ def talvez_imprimir(db):
     if ultima and time.time() - float(ultima) < 300:
         return
     meta(db, "tentativa", time.time())
+    sincronizar(db)
     linhas = gerar(db)
     try:
         imprimir(linhas)
@@ -519,6 +642,7 @@ def servico(db):
         sys.exit("Falta TELEGRAM_TOKEN no config.env")
     log("agente no ar; resumo às", HORA)
     while True:
+        sincronizar(db, espera=60)
         try:
             talvez_imprimir(db)
         except Exception as e:
@@ -549,6 +673,12 @@ if __name__ == "__main__":
         print(como_texto(gerar(banco)))
     elif acao == "imprimir":
         imprimir(gerar(banco))
+    elif acao == "trello":
+        try:
+            trello_listas()
+            print(f'Trello OK: tarefas novas em "{LISTA_NOVAS}", concluídas em "{LISTA_FEITO}"')
+        except Exception as e:
+            sys.exit(f"Trello com problema: {e if isinstance(e, RuntimeError) else type(e).__name__}")
     elif acao == "servico":
         servico(banco)
     else:

@@ -36,6 +36,16 @@ Reinicie, mande "oi" ao bot e copie o número que ele responder para `TELEGRAM_C
 
     systemctl restart agente-do-dia
 
+## Trello (opcional)
+
+Preencha as opções `TRELLO_` e confira com `agente trello`. O agente sincroniza a cada minuto, mais ou menos:
+
+- tarefa criada no Telegram vira cartão na lista de novas; cartão criado nessa lista vira tarefa;
+- concluir de um lado conclui do outro, e o cartão vai para a lista de feitas;
+- título e data mudados no Trello valem aqui;
+- remover no Telegram arquiva o cartão, sem excluir;
+- rotinas não viram cartões.
+
 ## 4. Testar
 
     agente previa      # mostra o cupom na tela
