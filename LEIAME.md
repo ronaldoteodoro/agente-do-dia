@@ -30,7 +30,7 @@ Edite `/opt/agente-do-dia/config.env`:
 - **Telegram:** crie um bot com o @BotFather e cole o token.
 - **Claude:** cole uma chave de API.
 - **Google Agenda:** no computador, abra as configurações da agenda, procure "Integrar agenda" e copie o "Endereço secreto no formato iCal". Quem tiver esse endereço lê sua agenda, então trate-o como senha.
-- **Papel:** `COLUNAS=32` para 58 mm ou `48` para 80 mm.
+- **Papel:** bobina contínua de 58 mm. Ajuste `MARGEM_MM` se sair deslocado e `DENSIDADE` se sair claro ou escuro.
 
 Reinicie, mande "oi" ao bot e copie o número que ele responder para `TELEGRAM_CHAT_ID`. Reinicie de novo. Depois disso, o bot ignora qualquer outra pessoa.
 

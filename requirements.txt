@@ -1,5 +1,5 @@
 requests
 icalendar
 recurring-ical-events
-python-escpos
+pillow
 tzdata

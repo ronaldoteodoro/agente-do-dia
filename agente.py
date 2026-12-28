@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 import icalendar
 import recurring_ical_events
 import requests
-from escpos.printer import Dummy
+from PIL import Image, ImageDraw, ImageFont
 
 E = os.environ.get
 FUSO = ZoneInfo(E("FUSO", "America/Sao_Paulo"))
@@ -33,8 +33,12 @@ CHAVE = E("ANTHROPIC_API_KEY", "")
 MODELO = E("MODELO", "claude-haiku-5-5")
 AGENDAS = E("GOOGLE_ICAL_URLS", "").split()
 IMPRESSORA = E("IMPRESSORA", "/dev/usb/lp0")
-COLUNAS = int(E("COLUNAS", "32"))  # 58 mm = 32, 80 mm = 48
-ACENTOS = E("ACENTOS", "0") == "1"
+COLUNAS = 32
+PONTOS_MM = 8  # 203 dpi
+LARGURA_MM = int(E("LARGURA_MM", "48"))  # área impressa em papel de 58 mm
+MARGEM_MM = int(E("MARGEM_MM", "0"))     # empurra a impressão para a direita
+DENSIDADE = int(E("DENSIDADE", "8"))     # 0 (claro) a 15 (escuro)
+FONTE = E("FONTE", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono")
 HORA = E("HORA_RESUMO", "07:00")
 HORA_LIMITE = E("HORA_LIMITE", "12:00")  # se o servidor ligar depois disso, não imprime sozinho
 
@@ -201,26 +205,59 @@ def gerar(db):
     return linhas_cupom(r, frase_do_dia(como_texto(linhas_cupom(r))))
 
 
-def sem_acento(s):
-    return unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+def desenhar(linhas):
+    """Desenha o cupom em imagens de até 100 mm, sem cortar linhas ao meio."""
+    larg = LARGURA_MM * PONTOS_MM
+    corpo = int(larg / COLUNAS / 0.602)  # largura de um caractere da DejaVu Sans Mono
+    fontes = {"titulo": ImageFont.truetype(FONTE + "-Bold.ttf", corpo * 2),
+              "secao": ImageFont.truetype(FONTE + "-Bold.ttf", corpo),
+              "texto": ImageFont.truetype(FONTE + ".ttf", corpo)}
+    paginas, img, y = [], None, 0
+    maximo = 100 * PONTOS_MM
+
+    def fechar():
+        if img:
+            paginas.append(img.crop((0, 0, larg, -(-y // PONTOS_MM) * PONTOS_MM)))
+
+    for estilo, t in linhas:
+        # emojis não existem na fonte
+        t = "".join(c for c in t if unicodedata.category(c) not in ("So", "Cs", "Cn", "Cf")
+                    and c != "\ufe0f").rstrip()
+        fonte = fontes[estilo]
+        altura = int(fonte.size * 1.3)
+        if img is None or y + altura > maximo:
+            fechar()
+            img, y = Image.new("1", (larg, maximo), 1), 0
+            d = ImageDraw.Draw(img)
+        x = (larg - d.textlength(t, font=fonte)) / 2 if estilo == "titulo" else 0
+        if set(t) == {"_"}:
+            d.line((0, y + altura - 3, larg, y + altura - 3), fill=0, width=2)
+        else:
+            d.text((x, y), t, font=fonte, fill=0)
+        y += altura
+    fechar()
+    return paginas
+
+
+def tspl(paginas):
+    """Converte as imagens para TSPL, a linguagem da AYIN AE240. No BITMAP, bit 0 é preto."""
+    dados = b""
+    for img in paginas:
+        larg, alt = img.size
+        dados += (f"SIZE {LARGURA_MM + MARGEM_MM} mm,{alt // PONTOS_MM} mm\r\nGAP 0 mm,0 mm\r\n"
+                  f"DENSITY {DENSIDADE}\r\nCLS\r\n"
+                  f"BITMAP {MARGEM_MM * PONTOS_MM},0,{larg // 8},{alt},0,").encode()
+        dados += img.tobytes() + b"\r\nPRINT 1,1\r\n"
+    return dados
 
 
 def imprimir(linhas):
-    p = Dummy()
-    p.hw("INIT")
-    for estilo, t in linhas:
-        if estilo == "titulo":
-            p.set(align="center", bold=True, double_width=True, double_height=True)
-        else:
-            p.set(align="left", bold=estilo == "secao", normal_textsize=True)
-        p.text((t if ACENTOS else sem_acento(t)) + "\n")
-    p.text("\n\n\n")
-    p._raw(b"\x1dV\x42\x00")  # corte parcial; ignorado por impressoras sem guilhotina
+    dados = tspl(desenhar(linhas + [("texto", "")] * 3))
     if not Path(IMPRESSORA).exists():
         raise RuntimeError(f"impressora não encontrada em {IMPRESSORA}")
     # processo separado: sem papel, a escrita pode travar, e o limite de tempo evita parar o bot
-    subprocess.run(["tee", IMPRESSORA], input=p.output, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.PIPE, timeout=30, check=True)
+    subprocess.run(["tee", IMPRESSORA], input=dados, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.PIPE, timeout=60, check=True)
 
 
 # ---------------------------------------------------------------- Claude

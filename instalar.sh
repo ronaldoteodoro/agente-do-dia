@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 apt-get update
-apt-get install -y python3-venv
+apt-get install -y python3-venv fonts-dejavu-core
 mkdir -p /opt/agente-do-dia /var/lib/agente-do-dia
 cp agente.py requirements.txt /opt/agente-do-dia/
 [ -f /opt/agente-do-dia/config.env ] || cp config.env.example /opt/agente-do-dia/config.env
