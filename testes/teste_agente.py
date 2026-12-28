@@ -37,7 +37,7 @@ relogio[0]+=timedelta(minutes=1)
 os.rename(lp,lp+"x"); a.talvez_imprimir(db); assert "Não consegui imprimir" in env[-1][1]["text"]
 n=len(env); a.meta(db,"tentativa",0); a.talvez_imprimir(db); assert len(env)==n  # avisa uma vez
 os.rename(lp+"x",lp); a.meta(db,"tentativa",0); a.talvez_imprimir(db)
-raw=open(lp,"rb").read(); assert raw.startswith(b"GAP 0 mm,0 mm\r\nSET TEAR OFF\r\nSIZE %d mm," % a.LARGURA_MM) and raw.endswith(b"PRINT 1,1\r\n")
+raw=open(lp,"rb").read(); assert raw.startswith(b"GAP 0,0\r\nSET TEAR OFF\r\nSIZE %d mm," % a.LARGURA_MM) and raw.endswith(b"PRINT 1,1\r\n")
 os.truncate(lp,0); a.meta(db,"tentativa",0); a.talvez_imprimir(db); assert os.path.getsize(lp)==0  # uma vez por dia
 txt=a.como_texto(a.gerar(db)); print("-----\n"+txt+"\n-----")
 assert "SO TERCA" not in txt and "\n09:30 Reuni" in txt and "[ ] 07:30 Passear" in txt and "[ ] 26/12 Pagar" in txt
@@ -54,13 +54,13 @@ from PIL import Image
 a.claude=fake
 a.executar(db,"adicionar_tarefa",{"titulo":"Pagar conta de luz","data":"2026-12-26"})
 L=a.gerar(db)+[("texto","linha longa %d 🎉"%i) for i in range(40)]
-pg=a.desenhar(L); d=a.tspl(pg); pos=len(b"GAP 0 mm,0 mm\r\nSET TEAR OFF\r\n"); ims=[]; W=a.LARGURA_MM; N=W
+pg=a.desenhar(L); d=a.tspl(pg); pos=len(b"GAP 0,0\r\nSET TEAR OFF\r\n"); ims=[]; W=a.LARGURA_MM; N=W
 while pos<len(d):   # decodifica como a impressora faria
-    m=re.compile(rb"SIZE %d mm,(\d+) mm\r\nGAP 0 mm,0 mm\r\nDENSITY 8\r\nCLS\r\nBITMAP 0,0,%d,(\d+),0,"%(W,N)).match(d,pos); assert m
-    h=int(m[2]); assert h==int(m[1])*8 and 240<=h<=1200,h; b=d[m.end():m.end()+N*h]; ims.append(Image.frombytes("1",(N*8,h),b))
+    m=re.compile(rb"SIZE %d mm,(\d+) mm\r\nGAP 0,0\r\nDENSITY 8\r\nCLS\r\nBITMAP 0,0,%d,(\d+),0,"%(W,N)).match(d,pos); assert m
+    h=int(m[2]); assert h==int(m[1])*8 and h==440,h; b=d[m.end():m.end()+N*h]; ims.append(Image.frombytes("1",(N*8,h),b))
     pos=m.end()+N*h; assert d[pos:pos+13]==b"\r\nPRINT 1,1\r\n"; pos+=13
 print("paginas",len(ims)); assert len(ims)>1; ims[0].save(os.environ.get("CUPOM",tmp+"/cupom.png"))
-curto=a.desenhar([("texto","oi")]); assert len(curto)==1 and curto[0].height>=240
+curto=a.desenhar([("texto","oi")]); assert len(curto)==1 and curto[0].height==440
 a.imprimir_moldura()
 # estado: impressora simulada num pseudoterminal
 import pty,tty
@@ -69,5 +69,14 @@ def resp(c):
     assert os.read(m1,8)==b"\x1b!?"; os.write(m1,c)
 for c,n in ((b"\x00","sem erro"),(b"\x02","fim da etiqueta"),(b"\x05","sem papel")):
     th=threading.Thread(target=resp,args=(c,)); th.start(); r=a.descrever_estado(a.estado_impressora()); th.join(); assert n in r,r
+def simula(respostas):
+    b=b""
+    while respostas:
+        b+=os.read(m1,65536)
+        if b.endswith(b"\x1b!?"): os.write(m1,bytes([respostas.pop(0)])); b=b""
+for seq,esp in (([0,0x20,0],"Impresso."),([2],"Não imprimi."),([0,2],"confira")):
+    fila=list(seq); th=threading.Thread(target=simula,args=(fila,)); th.start()
+    a.tratar_mensagem(db,"/imprimir"); th.join(5); assert not fila and esp in env[-1][1]["text"],(seq,env[-1])
+print(env[-1][1]["text"])
 assert "não respondeu" in a.descrever_estado(a.estado_impressora(0.2))
 print("TUDO OK")

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import textwrap
@@ -28,7 +29,7 @@ import recurring_ical_events
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-VERSAO = "9"
+VERSAO = "10"
 
 E = os.environ.get
 FUSO = ZoneInfo(E("FUSO", "America/Sao_Paulo"))
@@ -47,7 +48,9 @@ ESCALA = 1.25 if LARGO else 1         # letras maiores no papel largo
 COLUNAS = 40 if LARGO else 32         # letra miúda
 MARGEM_MM = int(E("MARGEM_MM", "0"))  # empurra a impressão para a direita
 AVANCO_MM = int(E("AVANCO_MM", "15"))  # papel que sobra no fim, para rasgar
-PAGINA_MAX_MM, PAGINA_MIN_MM = 150, 30  # tamanhos de etiqueta comuns para a impressora
+# Toda página tem o mesmo comprimento: em papel contínuo, a AE240 acusa "fim da etiqueta não
+# encontrado" quando o tamanho muda entre uma página e outra (testado em 28/12/2026 com 55 mm).
+PAGINA_MM = 55
 DENSIDADE = int(E("DENSIDADE", "8"))     # 0 (claro) a 15 (escuro)
 FONTES = E("PASTA_FONTES", "/usr/share/fonts/truetype/dejavu") + "/"
 FONTE_TAREFA = int(E("FONTE_TAREFA", "32"))  # altura da letra em pontos; 8 pontos = 1 mm
@@ -407,7 +410,7 @@ def gerar(db):
 
 
 def desenhar(linhas):
-    """Desenha o cupom em páginas, sem cortar linhas ao meio. A última já inclui o avanço."""
+    """Desenha o cupom em páginas de comprimento fixo, sem cortar linhas ao meio."""
     larg = LARGURA_MM * PONTOS_MM
     letra = int(FONTE_TAREFA * (1 if LARGO else 0.75))
     corpo = int(larg / COLUNAS / 0.602)  # largura de um caractere da DejaVu Sans Mono
@@ -441,11 +444,11 @@ def desenhar(linhas):
         return saida + [atual]
 
     paginas, img, y = [], None, 0
-    maximo = (PAGINA_MAX_MM - AVANCO_MM) * PONTOS_MM  # reserva espaço para o avanço
+    maximo = PAGINA_MM * PONTOS_MM
 
     def fechar():
         if img:
-            paginas.append(img.crop((0, 0, larg, -(-y // PONTOS_MM) * PONTOS_MM)))
+            paginas.append(img)
 
     lado = int(letra * 0.85)
     recuo = 0  # onde começa o nome da última tarefa
@@ -488,26 +491,20 @@ def desenhar(linhas):
                 d.line((0, y + int(32 * ESCALA), larg, y + int(32 * ESCALA)), fill=0, width=3)
             y += passo
     fechar()
-    return paginas[:-1] + [com_avanco(paginas[-1])]
-
-
-def com_avanco(img):
-    """Espaço para rasgar no fim. A impressora pode ignorar papel vazio; o tracinho a obriga a puxar."""
-    alt = max(img.height + AVANCO_MM * PONTOS_MM, PAGINA_MIN_MM * PONTOS_MM)
-    nova = Image.new("1", (img.width, alt), 1)
-    nova.paste(img, (0, 0))
-    meio = img.width // 2
-    ImageDraw.Draw(nova).line((meio - 12, alt - 2, meio + 12, alt - 2), fill=0, width=2)
-    return nova
+    if not paginas or maximo - y < AVANCO_MM * PONTOS_MM:
+        paginas.append(Image.new("1", (larg, maximo), 1))  # sobra para rasgar depois da serrilha
+    return paginas
 
 
 def tspl(paginas):
     """Converte as imagens para TSPL, a linguagem da AYIN AE240. No BITMAP, bit 0 é preto."""
     # papel contínuo: sem intervalo entre etiquetas e sem procurar o ponto de corte
-    dados = b"GAP 0 mm,0 mm\r\nSET TEAR OFF\r\n"
+    dados = b"GAP 0,0\r\nSET TEAR OFF\r\n"
     for img in paginas:
         larg, alt = img.size
-        dados += (f"SIZE {LARGURA_MM + MARGEM_MM} mm,{alt // PONTOS_MM} mm\r\nGAP 0 mm,0 mm\r\n"
+        # ponto quase invisível no canto: a impressora pode encurtar a página se o fim for vazio
+        img.paste(0, (larg - 2, alt - 2, larg, alt))
+        dados += (f"SIZE {LARGURA_MM + MARGEM_MM} mm,{alt // PONTOS_MM} mm\r\nGAP 0,0\r\n"
                   f"DENSITY {DENSIDADE}\r\nCLS\r\n"
                   f"BITMAP {MARGEM_MM * PONTOS_MM},0,{larg // 8},{alt},0,").encode()
         dados += img.tobytes() + b"\r\nPRINT 1,1\r\n"
@@ -515,18 +512,19 @@ def tspl(paginas):
 
 
 def imprimir(linhas):
-    enviar_impressora(tspl(desenhar(linhas)))
+    """Devolve um aviso se a impressora acusar erro depois de receber tudo, ou vazio."""
+    return enviar_impressora(tspl(desenhar(linhas)))
 
 
 def imprimir_moldura():
     larg, alt = LARGURA_MM * PONTOS_MM, 40 * PONTOS_MM
-    img = Image.new("1", (larg, alt), 1)
+    img = Image.new("1", (larg, PAGINA_MM * PONTOS_MM), 1)
     d = ImageDraw.Draw(img)
     d.fontmode = "1"
     d.rectangle((0, 0, larg - 1, alt - 1), outline=0, width=4)
     d.text((24, 40), f"PAPEL {PAPEL_MM} mm", font=ImageFont.truetype(FONTES + "DejaVuSans-Bold.ttf", 44), fill=0)
     d.text((24, 120), f"área impressa: {LARGURA_MM} mm", font=ImageFont.truetype(FONTES + "DejaVuSans.ttf", 28), fill=0)
-    enviar_impressora(tspl([com_avanco(img)]))
+    return enviar_impressora(tspl([img]))
 
 
 ESTADOS = {0x01: "tampa aberta", 0x02: "papel preso ou fim da etiqueta não encontrado", 0x04: "sem papel",
@@ -559,12 +557,33 @@ def descrever_estado(b):
     return f"Estado 0x{b:02x}: " + (", ".join(nomes) or "pronta, sem erro")
 
 
+def erro_impressora(esperar_fim=False):
+    """Erro que exige ação (tampa, papel, etiqueta) ou vazio. Sem resposta, supõe que está tudo bem."""
+    if not stat.S_ISCHR(os.stat(IMPRESSORA).st_mode):
+        return ""
+    b = None
+    for _ in range(20 if esperar_fim else 1):
+        if esperar_fim:
+            time.sleep(1)
+        try:
+            b = estado_impressora()
+        except OSError:
+            continue
+        if b is None or not b & 0x20:  # 0x20: ainda imprimindo
+            break
+    return descrever_estado(b) if b and b & 0x87 else ""
+
+
 def enviar_impressora(dados):
     if not Path(IMPRESSORA).exists():
         raise RuntimeError(f"impressora não encontrada em {IMPRESSORA}")
+    erro = erro_impressora()
+    if erro:  # em erro, ela aceitaria os dados sem imprimir
+        raise RuntimeError(erro)
     # processo separado: sem papel, a escrita pode travar, e o limite de tempo evita parar o bot
     subprocess.run(["tee", IMPRESSORA], input=dados, stdout=subprocess.DEVNULL,
                    stderr=subprocess.PIPE, timeout=60, check=True)
+    return erro_impressora(esperar_fim=True)
 
 
 # ---------------------------------------------------------------- Claude
@@ -750,8 +769,12 @@ def tratar_mensagem(db, texto):
         p = painel(db)
         enviar(p.pop("text"), **p)
     elif cmd == "/imprimir":
-        imprimir(gerar(db))
-        enviar("🖨 Enviado para a impressora.")
+        try:
+            aviso = imprimir(gerar(db))
+        except RuntimeError as e:
+            enviar(f"🖨 Não imprimi. {e}. Resolva na impressora e mande /imprimir de novo.")
+            return
+        enviar(f"🖨 Enviado, mas confira se saiu inteiro. {aviso}." if aviso else "🖨 Impresso.")
     elif cmd == "/planejar":
         meta(db, "mover", agora().date().isoformat())
         sincronizar(db)
@@ -823,15 +846,18 @@ def talvez_imprimir(db):
     sincronizar(db)
     linhas = gerar(db)
     try:
-        imprimir(linhas)
+        aviso = imprimir(linhas)
         meta(db, "impresso", hoje)
         log("resumo impresso")
         meta(db, "mover", hoje)
         sincronizar(db)
+        if aviso and CHAT:
+            enviar(f"🖨 Imprimi o resumo, mas confira se saiu inteiro. {aviso}. Se faltou, mande /imprimir.")
     except Exception as e:
         log("impressão falhou:", e)
         if CHAT and meta(db, "avisado") != hoje:
-            enviar("🖨 Não consegui imprimir; tento de novo a cada 5 min até "
+            motivo = f" ({e})" if isinstance(e, RuntimeError) else ""
+            enviar(f"🖨 Não consegui imprimir{motivo}; tento de novo a cada 5 min até "
                    f"{HORA_LIMITE}. Seu dia:\n\n" + como_texto(linhas).split("\nNOTAS")[0])
             meta(db, "avisado", hoje)
 
@@ -874,7 +900,10 @@ if __name__ == "__main__":
     if acao == "previa":
         print(como_texto(gerar(banco)))
     elif acao == "imprimir":
-        imprimir(gerar(banco))
+        try:
+            print(imprimir(gerar(banco)) or "Impresso, sem erro")
+        except RuntimeError as e:
+            sys.exit(f"Não imprimi: {e}")
     elif acao == "trello":
         try:
             existe = trello_listas()[3]
@@ -884,8 +913,10 @@ if __name__ == "__main__":
         except Exception as e:
             sys.exit(f"Trello com problema: {e if isinstance(e, RuntimeError) else type(e).__name__}")
     elif acao == "teste":
-        imprimir_moldura()
-        print(f"Moldura enviada para papel de {PAPEL_MM} mm")
+        try:
+            print(f"Moldura de {PAPEL_MM} mm:", imprimir_moldura() or "impressa, sem erro")
+        except RuntimeError as e:
+            sys.exit(f"Não imprimi: {e}")
     elif acao == "status":
         try:
             print(descrever_estado(estado_impressora()))
