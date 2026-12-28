@@ -45,6 +45,7 @@ TRELLO_TOKEN = E("TRELLO_TOKEN", "")
 TRELLO_QUADRO = E("TRELLO_QUADRO", "")
 LISTA_NOVAS = E("TRELLO_LISTA_NOVAS", "A fazer")
 LISTA_FEITO = E("TRELLO_LISTA_FEITO", "Feito")
+MARCA = "🔁 "  # identifica as rotinas no Trello
 HORA = E("HORA_RESUMO", "07:00")
 HORA_LIMITE = E("HORA_LIMITE", "12:00")  # se o servidor ligar depois disso, não imprime sozinho
 
@@ -82,6 +83,10 @@ def abrir_banco():
         db.execute("ALTER TABLE tarefas ADD COLUMN card_id TEXT")
         # sujo=1: mudou aqui e ainda não foi para o Trello
         db.execute("ALTER TABLE tarefas ADD COLUMN sujo INTEGER NOT NULL DEFAULT 1")
+    if "card_id" not in [c["name"] for c in db.execute("PRAGMA table_info(rotinas)")]:
+        db.execute("ALTER TABLE rotinas ADD COLUMN card_id TEXT")
+        db.execute("ALTER TABLE rotinas ADD COLUMN card_dia TEXT")  # dia em que o cartão foi aberto
+        db.execute("ALTER TABLE rotinas ADD COLUMN card_feito INTEGER NOT NULL DEFAULT 0")
     return db
 
 
@@ -177,6 +182,38 @@ def de_due(due):
     return d.date().isoformat(), None if hora == "23:59" else hora
 
 
+def enviar_rotinas(db, hoje, novas, feito):
+    """Um cartão por rotina: abre em cada dia previsto e vai para "Feito" ao concluir."""
+    for r in db.execute("SELECT * FROM rotinas WHERE instr(dias,?) AND card_dia IS NOT ?",
+                        (str(date.fromisoformat(hoje).weekday()), hoje)).fetchall():
+        campos = {"name": MARCA + r["titulo"], "due": para_due(hoje, r["hora"]),
+                  "dueComplete": False, "idList": novas}
+        c = r["card_id"] and trello("PUT", f"cards/{r['card_id']}", closed=False, **campos)
+        if not c:
+            c = trello("POST", "cards", pos="bottom", **campos)
+        db.execute("UPDATE rotinas SET card_id=?, card_dia=?, card_feito=0 WHERE id=?",
+                   (c["id"], hoje, r["id"]))
+    for r in db.execute("SELECT r.* FROM rotinas r JOIN rotina_feita f ON f.rotina_id=r.id AND f.data=? "
+                        "WHERE r.card_dia=? AND NOT r.card_feito", (hoje, hoje)).fetchall():
+        trello("PUT", f"cards/{r['card_id']}", dueComplete=True, idList=feito)
+        db.execute("UPDATE rotinas SET card_feito=1 WHERE id=?", (r["id"],))
+
+
+def receber_rotinas(db, hoje, cards, feito, completo):
+    for r in db.execute("SELECT * FROM rotinas WHERE card_dia=?", (hoje,)).fetchall():
+        c = cards.get(r["card_id"])
+        if not c and not completo:
+            continue
+        pronta = not c or c.get("dueComplete") or c["idList"] == feito  # arquivado conta como feito
+        if pronta and not r["card_feito"]:
+            db.execute("INSERT OR IGNORE INTO rotina_feita VALUES(?,?)", (r["id"], hoje))
+        elif not pronta and r["card_feito"]:
+            db.execute("DELETE FROM rotina_feita WHERE rotina_id=? AND data=?", (r["id"], hoje))
+        titulo = c["name"].removeprefix(MARCA.strip()).strip() if c else r["titulo"]
+        db.execute("UPDATE rotinas SET card_feito=?, titulo=? WHERE id=?",
+                   (int(bool(pronta)), titulo or r["titulo"], r["id"]))
+
+
 def sincronizar_trello(db):
     quadro, novas, feito = trello_listas()
     # 1. envia o que mudou aqui
@@ -195,9 +232,14 @@ def sincronizar_trello(db):
             campos["idList"] = feito
         trello("PUT", f"cards/{t['card_id']}", **campos)
         db.execute("UPDATE tarefas SET sujo=0 WHERE id=?", (t["id"],))
+    hoje = agora().date().isoformat()
+    enviar_rotinas(db, hoje, novas, feito)
     # 2. traz o que mudou lá
     cards = {c["id"]: c for c in trello("GET", f"boards/{quadro}/cards", filter="visible",
                                         fields="name,due,dueComplete,idList")}
+    completo = len(cards) < 1000  # limite por resposta; acima dele, ausência não prova nada
+    receber_rotinas(db, hoje, cards, feito, completo)
+    rotinas = {r["card_id"] for r in db.execute("SELECT card_id FROM rotinas")}
     ligadas = {t["card_id"]: t for t in db.execute("SELECT * FROM tarefas WHERE card_id IS NOT NULL")}
     for cid, c in cards.items():
         data, hora = de_due(c.get("due"))
@@ -208,10 +250,10 @@ def sincronizar_trello(db):
             if (t["titulo"], t["data"], t["hora"], t["feita_em"]) != (c["name"], data, hora, feita):
                 db.execute("UPDATE tarefas SET titulo=?,data=?,hora=?,feita_em=? WHERE id=?",
                            (c["name"], data, hora, feita, t["id"]))
-        elif c["idList"] == novas and not pronta:
+        elif cid not in rotinas and c["idList"] == novas and not pronta:
             db.execute("INSERT INTO tarefas(titulo,data,hora,criada_em,card_id,sujo) VALUES(?,?,?,?,?,0)",
                        (c["name"], data, hora, agora().isoformat(), cid))
-    if len(cards) < 1000:  # limite de cartões por resposta; acima dele, ausência não prova nada
+    if completo:
         for cid, t in ligadas.items():
             if cid not in cards and not t["feita_em"]:  # arquivado ou excluído no Trello
                 db.execute("UPDATE tarefas SET feita_em=? WHERE id=?", (agora().isoformat(), t["id"]))
@@ -474,7 +516,7 @@ def executar(db, nome, a):
     if nome in ("remover_tarefa", "remover_rotina"):
         tabela = nome.split("_")[1] + "s"
         t = achar(tabela)
-        if tabela == "tarefas" and t["card_id"]:
+        if t["card_id"]:
             db.execute("INSERT OR IGNORE INTO trello_arquivar VALUES(?)", (t["card_id"],))
         db.execute(f"DELETE FROM {tabela} WHERE id=?", (t["id"],))
         return f"🗑 {t['titulo']}"

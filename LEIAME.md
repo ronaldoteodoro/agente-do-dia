@@ -44,7 +44,7 @@ Preencha as opções `TRELLO_` e confira com `agente trello`. O agente sincroniz
 - concluir de um lado conclui do outro, e o cartão vai para a lista de feitas;
 - título e data mudados no Trello valem aqui;
 - remover no Telegram arquiva o cartão, sem excluir;
-- rotinas não viram cartões.
+- cada rotina tem um cartão fixo, marcado com 🔁, que reabre na lista de novas em cada dia previsto.
 
 ## 4. Testar
 
