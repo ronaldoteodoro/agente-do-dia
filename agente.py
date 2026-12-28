@@ -45,6 +45,7 @@ TRELLO_TOKEN = E("TRELLO_TOKEN", "")
 TRELLO_QUADRO = E("TRELLO_QUADRO", "")
 LISTA_NOVAS = E("TRELLO_LISTA_NOVAS", "A fazer")
 LISTA_FEITO = E("TRELLO_LISTA_FEITO", "Feito")
+LISTA_HOJE = E("TRELLO_LISTA_HOJE", "Fazer Hoje")  # vazio desliga
 MARCA = "🔁 "  # identifica as rotinas no Trello
 HORA = E("HORA_RESUMO", "07:00")
 HORA_LIMITE = E("HORA_LIMITE", "12:00")  # se o servidor ligar depois disso, não imprime sozinho
@@ -147,7 +148,7 @@ def trello(metodo, caminho, **dados):
                          headers={"Authorization": f'OAuth oauth_consumer_key="{TRELLO_CHAVE}", '
                                                    f'oauth_token="{TRELLO_TOKEN}"'},
                          **({"params": dados} if metodo == "GET" else {"json": dados}))
-    if r.status_code == 404 and metodo == "PUT":
+    if r.status_code == 404 and caminho.startswith("cards/"):
         return None  # cartão excluído no Trello
     if not r.ok:
         raise RuntimeError(f"Trello respondeu {r.status_code}")
@@ -157,14 +158,29 @@ def trello(metodo, caminho, **dados):
 def trello_listas():
     m = re.search(r"/b/([^/]+)", TRELLO_QUADRO)
     quadro = m[1] if m else TRELLO_QUADRO.strip()
-    listas = {l["name"].strip().lower(): l["id"]
-              for l in trello("GET", f"boards/{quadro}/lists", filter="open", fields="name")}
+    abertas = trello("GET", f"boards/{quadro}/lists", filter="open", fields="name,pos,idBoard")
+    listas = {l["name"].strip().lower(): l["id"] for l in abertas}
     ids = []
     for nome in (LISTA_NOVAS, LISTA_FEITO):
         if nome.strip().lower() not in listas:
             raise RuntimeError(f'lista "{nome}" não existe no quadro. Listas: {", ".join(listas)}')
         ids.append(listas[nome.strip().lower()])
-    return quadro, *ids
+    hoje = LISTA_HOJE.strip() and listas.get(LISTA_HOJE.strip().lower())
+    return quadro, *ids, hoje or None
+
+
+def mover_plano(db, dia, novas, lista):
+    """Leva o plano do dia de "A fazer" para "Fazer Hoje". Quem já está em outra lista fica onde está."""
+    if not lista:
+        abertas = trello("GET", f"lists/{novas}", fields="pos,idBoard")
+        lista = trello("POST", "lists", name=LISTA_HOJE.strip(), idBoard=abertas["idBoard"],
+                       pos=abertas["pos"] + 1)["id"]
+    plano = {r["card_id"] for r in db.execute(
+        "SELECT card_id FROM tarefas WHERE feita_em IS NULL AND data<=? "
+        "UNION SELECT card_id FROM rotinas WHERE card_dia=? AND NOT card_feito", (dia, dia))}
+    for c in trello("GET", f"lists/{novas}/cards", fields="id"):
+        if c["id"] in plano:
+            trello("PUT", f"cards/{c['id']}", idList=lista)
 
 
 def para_due(data, hora):
@@ -215,7 +231,8 @@ def receber_rotinas(db, hoje, cards, feito, completo):
 
 
 def sincronizar_trello(db):
-    quadro, novas, feito = trello_listas()
+    quadro, novas, feito, lista_hoje = trello_listas()
+    hoje = agora().date().isoformat()
     # 1. envia o que mudou aqui
     for a in db.execute("SELECT card_id FROM trello_arquivar").fetchall():
         trello("PUT", f"cards/{a['card_id']}", closed=True)
@@ -230,9 +247,12 @@ def sincronizar_trello(db):
             continue
         if t["feita_em"]:
             campos["idList"] = feito
+        elif lista_hoje and (not t["data"] or t["data"] > hoje):
+            c = trello("GET", f"cards/{t['card_id']}", fields="idList")
+            if c and c["idList"] == lista_hoje:  # adiada: sai do plano de hoje
+                campos["idList"] = novas
         trello("PUT", f"cards/{t['card_id']}", **campos)
         db.execute("UPDATE tarefas SET sujo=0 WHERE id=?", (t["id"],))
-    hoje = agora().date().isoformat()
     enviar_rotinas(db, hoje, novas, feito)
     # 2. traz o que mudou lá
     cards = {c["id"]: c for c in trello("GET", f"boards/{quadro}/cards", filter="visible",
@@ -250,13 +270,17 @@ def sincronizar_trello(db):
             if (t["titulo"], t["data"], t["hora"], t["feita_em"]) != (c["name"], data, hora, feita):
                 db.execute("UPDATE tarefas SET titulo=?,data=?,hora=?,feita_em=? WHERE id=?",
                            (c["name"], data, hora, feita, t["id"]))
-        elif cid not in rotinas and c["idList"] == novas and not pronta:
+        elif cid not in rotinas and c["idList"] in (novas, lista_hoje) and not pronta:
             db.execute("INSERT INTO tarefas(titulo,data,hora,criada_em,card_id,sujo) VALUES(?,?,?,?,?,0)",
                        (c["name"], data, hora, agora().isoformat(), cid))
     if completo:
         for cid, t in ligadas.items():
             if cid not in cards and not t["feita_em"]:  # arquivado ou excluído no Trello
                 db.execute("UPDATE tarefas SET feita_em=? WHERE id=?", (agora().isoformat(), t["id"]))
+    # 3. depois da impressão das 7h (ou do /planejar), move o plano do dia
+    if LISTA_HOJE.strip() and meta(db, "mover") == hoje:
+        mover_plano(db, hoje, novas, lista_hoje)
+        meta(db, "mover", "")
 
 
 def sincronizar(db, espera=0):
@@ -561,6 +585,7 @@ AJUDA = """Escreva normalmente: "amanhã às 10h levar o carro na oficina", "tod
 
 /hoje  itens de hoje, com botões para concluir
 /imprimir  imprime o cupom agora
+/planejar  move o plano de hoje para a lista do dia no Trello
 /add texto  adiciona para hoje, sem usar IA
 /rotinas  lista as rotinas"""
 
@@ -602,6 +627,11 @@ def tratar_mensagem(db, texto):
     elif cmd == "/imprimir":
         imprimir(gerar(db))
         enviar("🖨 Enviado para a impressora.")
+    elif cmd == "/planejar":
+        meta(db, "mover", agora().date().isoformat())
+        sincronizar(db)
+        enviar("Não consegui agora; tento de novo em 1 minuto." if meta(db, "mover")
+               else f'📋 Plano de hoje na lista "{LISTA_HOJE}".')
     elif cmd == "/add" and resto.strip():
         enviar(executar(db, "adicionar_tarefa",
                         {"titulo": resto, "data": agora().date().isoformat()}))
@@ -671,6 +701,8 @@ def talvez_imprimir(db):
         imprimir(linhas)
         meta(db, "impresso", hoje)
         log("resumo impresso")
+        meta(db, "mover", hoje)
+        sincronizar(db)
     except Exception as e:
         log("impressão falhou:", e)
         if CHAT and meta(db, "avisado") != hoje:
@@ -717,8 +749,10 @@ if __name__ == "__main__":
         imprimir(gerar(banco))
     elif acao == "trello":
         try:
-            trello_listas()
+            existe = trello_listas()[3]
             print(f'Trello OK: tarefas novas em "{LISTA_NOVAS}", concluídas em "{LISTA_FEITO}"')
+            if LISTA_HOJE.strip():
+                print(f'Plano do dia em "{LISTA_HOJE}"' + ("" if existe else " (será criada no primeiro uso)"))
         except Exception as e:
             sys.exit(f"Trello com problema: {e if isinstance(e, RuntimeError) else type(e).__name__}")
     elif acao == "servico":

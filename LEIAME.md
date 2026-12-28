@@ -46,6 +46,8 @@ Preencha as opções `TRELLO_` e confira com `agente trello`. O agente sincroniz
 - remover no Telegram arquiva o cartão, sem excluir;
 - cada rotina tem um cartão fixo, marcado com 🔁, que reabre na lista de novas em cada dia previsto.
 
+Depois da impressão automática das 7h, as tarefas do dia, as atrasadas e as rotinas vão de "A fazer" para "Fazer Hoje". Reimprimir não move nada; `/planejar` move na hora, sem imprimir.
+
 ## 4. Testar
 
     agente previa      # mostra o cupom na tela
