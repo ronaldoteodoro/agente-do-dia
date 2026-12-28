@@ -30,7 +30,7 @@ Edite `/opt/agente-do-dia/config.env`:
 - **Telegram:** crie um bot com o @BotFather e cole o token.
 - **Claude:** cole uma chave de API.
 - **Google Agenda:** no computador, abra as configurações da agenda, procure "Integrar agenda" e copie o "Endereço secreto no formato iCal". Quem tiver esse endereço lê sua agenda, então trate-o como senha.
-- **Papel:** bobina contínua de 58 mm. Ajuste `MARGEM_MM` se sair deslocado e `DENSIDADE` se sair claro ou escuro.
+- **Papel:** bobina contínua de 58 ou 80 mm, em `PAPEL_MM`. Ajuste `MARGEM_MM` se sair deslocado e `DENSIDADE` se sair claro ou escuro.
 
 Reinicie, mande "oi" ao bot e copie o número que ele responder para `TELEGRAM_CHAT_ID`. Reinicie de novo. Depois disso, o bot ignora qualquer outra pessoa.
 
@@ -52,6 +52,8 @@ Depois da impressão automática das 7h, as tarefas do dia, as atrasadas e as ro
 
     agente previa      # mostra o cupom na tela
     agente imprimir    # imprime agora
+    agente teste       # moldura para conferir largura e margem
+    agente status      # mostra se a impressora acusa erro
     journalctl -u agente-do-dia -f
 
 ## Se algo falhar

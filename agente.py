@@ -6,6 +6,8 @@ Uso:
   agente.py previa       mostra o cupom de hoje na tela
   agente.py imprimir     imprime o cupom de hoje agora
   agente.py trello       confere a conexão com o Trello, sem mudar nada
+  agente.py teste        imprime uma moldura para conferir largura e margem
+  agente.py status       pergunta à impressora se há algum erro
   agente.py versao       mostra a versão instalada
 """
 import json
@@ -26,7 +28,7 @@ import recurring_ical_events
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-VERSAO = "7"
+VERSAO = "8"
 
 E = os.environ.get
 FUSO = ZoneInfo(E("FUSO", "America/Sao_Paulo"))
@@ -37,10 +39,15 @@ CHAVE = E("ANTHROPIC_API_KEY", "")
 MODELO = E("MODELO", "claude-haiku-5-5")
 AGENDAS = E("GOOGLE_ICAL_URLS", "").split()
 IMPRESSORA = E("IMPRESSORA", "/dev/usb/lp0")
-COLUNAS = 32
 PONTOS_MM = 8  # 203 dpi
-LARGURA_MM = int(E("LARGURA_MM", "48"))  # área impressa em papel de 58 mm
-MARGEM_MM = int(E("MARGEM_MM", "0"))     # empurra a impressão para a direita
+PAPEL_MM = int(E("PAPEL_MM", "58"))   # largura da bobina: 58 ou 80
+LARGURA_MM = PAPEL_MM - (10 if PAPEL_MM < 80 else 8)  # área impressa: 48 ou 72 mm
+LARGO = PAPEL_MM >= 80
+ESCALA = 1.25 if LARGO else 1         # letras maiores no papel largo
+COLUNAS = 40 if LARGO else 32         # letra miúda
+MARGEM_MM = int(E("MARGEM_MM", "0"))  # empurra a impressão para a direita
+AVANCO_MM = int(E("AVANCO_MM", "15"))  # papel que sobra no fim, para rasgar
+PAGINA_MAX_MM, PAGINA_MIN_MM = 150, 30  # tamanhos de etiqueta comuns para a impressora
 DENSIDADE = int(E("DENSIDADE", "8"))     # 0 (claro) a 15 (escuro)
 FONTES = E("PASTA_FONTES", "/usr/share/fonts/truetype/dejavu") + "/"
 FONTE_TAREFA = int(E("FONTE_TAREFA", "32"))  # altura da letra em pontos; 8 pontos = 1 mm
@@ -399,17 +406,18 @@ def gerar(db):
 
 
 def desenhar(linhas):
-    """Desenha o cupom em imagens de até 100 mm, sem cortar linhas ao meio."""
+    """Desenha o cupom em páginas, sem cortar linhas ao meio. A última já inclui o avanço."""
     larg = LARGURA_MM * PONTOS_MM
+    letra = int(FONTE_TAREFA * ESCALA)
     corpo = int(larg / COLUNAS / 0.602)  # largura de um caractere da DejaVu Sans Mono
 
     def fonte_de(nome, tam):
         return ImageFont.truetype(FONTES + nome + ".ttf", tam)
 
-    fontes = {"titulo": fonte_de("DejaVuSans-Bold", 42),
-              "secao": fonte_de("DejaVuSans-Bold", 24),
-              "item": fonte_de("DejaVuSans-Bold", FONTE_TAREFA),
-              "nome": fonte_de("DejaVuSans", FONTE_TAREFA),
+    fontes = {"titulo": fonte_de("DejaVuSans-Bold", int(42 * ESCALA)),
+              "secao": fonte_de("DejaVuSans-Bold", int(24 * ESCALA)),
+              "item": fonte_de("DejaVuSans-Bold", letra),
+              "nome": fonte_de("DejaVuSans", letra),
               "texto": fonte_de("DejaVuSansMono", corpo)}
 
     def quebrar(texto, fonte):
@@ -431,7 +439,7 @@ def desenhar(linhas):
         return saida + [atual]
 
     paginas, img, y = [], None, 0
-    maximo = 100 * PONTOS_MM
+    maximo = (PAGINA_MAX_MM - AVANCO_MM) * PONTOS_MM  # reserva espaço para o avanço
 
     def fechar():
         if img:
@@ -460,10 +468,10 @@ def desenhar(linhas):
             d.fontmode = "1"  # sem suavização: a térmica só tem preto e branco
         x = (larg - d.textlength(t, font=fonte)) / 2 if estilo == "titulo" else 0
         if estilo == "secao":
-            d.line((0, y + 32, larg, y + 32), fill=0, width=3)
+            d.line((0, y + int(32 * ESCALA), larg, y + int(32 * ESCALA)), fill=0, width=3)
         if estilo == "item" and t.startswith("[ ]"):
-            lado = int(FONTE_TAREFA * 0.85)
-            topo = y + int(FONTE_TAREFA * 0.18)
+            lado = int(letra * 0.85)
+            topo = y + int(letra * 0.18)
             d.rectangle((1, topo, 1 + lado, topo + lado), outline=0, width=3)
             t, x = t[4:], lado + 14
         if t and set(t) == {"_"}:
@@ -472,12 +480,23 @@ def desenhar(linhas):
             d.text((x, y), t, font=fonte, fill=0)
         y += altura
     fechar()
-    return paginas
+    return paginas[:-1] + [com_avanco(paginas[-1])]
+
+
+def com_avanco(img):
+    """Espaço para rasgar no fim. A impressora pode ignorar papel vazio; o tracinho a obriga a puxar."""
+    alt = max(img.height + AVANCO_MM * PONTOS_MM, PAGINA_MIN_MM * PONTOS_MM)
+    nova = Image.new("1", (img.width, alt), 1)
+    nova.paste(img, (0, 0))
+    meio = img.width // 2
+    ImageDraw.Draw(nova).line((meio - 12, alt - 2, meio + 12, alt - 2), fill=0, width=2)
+    return nova
 
 
 def tspl(paginas):
     """Converte as imagens para TSPL, a linguagem da AYIN AE240. No BITMAP, bit 0 é preto."""
-    dados = b""
+    # papel contínuo: sem intervalo entre etiquetas e sem procurar o ponto de corte
+    dados = b"GAP 0 mm,0 mm\r\nSET TEAR OFF\r\n"
     for img in paginas:
         larg, alt = img.size
         dados += (f"SIZE {LARGURA_MM + MARGEM_MM} mm,{alt // PONTOS_MM} mm\r\nGAP 0 mm,0 mm\r\n"
@@ -488,10 +507,51 @@ def tspl(paginas):
 
 
 def imprimir(linhas):
-    avanco = Image.new("1", (LARGURA_MM * PONTOS_MM, int(E("AVANCO_MM", "15")) * PONTOS_MM), 1)
-    # a impressora pode ignorar espaço vazio no fim; este tracinho a obriga a avançar
-    ImageDraw.Draw(avanco).line((180, avanco.height - 2, 204, avanco.height - 2), fill=0, width=2)
-    dados = tspl(desenhar(linhas) + [avanco])
+    enviar_impressora(tspl(desenhar(linhas)))
+
+
+def imprimir_moldura():
+    larg, alt = LARGURA_MM * PONTOS_MM, 40 * PONTOS_MM
+    img = Image.new("1", (larg, alt), 1)
+    d = ImageDraw.Draw(img)
+    d.fontmode = "1"
+    d.rectangle((0, 0, larg - 1, alt - 1), outline=0, width=4)
+    d.text((24, 40), f"PAPEL {PAPEL_MM} mm", font=ImageFont.truetype(FONTES + "DejaVuSans-Bold.ttf", 44), fill=0)
+    d.text((24, 120), f"área impressa: {LARGURA_MM} mm", font=ImageFont.truetype(FONTES + "DejaVuSans.ttf", 28), fill=0)
+    enviar_impressora(tspl([com_avanco(img)]))
+
+
+ESTADOS = {0x01: "tampa aberta", 0x02: "papel preso ou fim da etiqueta não encontrado", 0x04: "sem papel",
+           0x08: "sem ribbon", 0x10: "em pausa", 0x20: "imprimindo", 0x80: "outro erro"}
+
+
+def estado_impressora(espera=2):
+    """Pergunta o estado em TSPL (ESC ! ?). Devolve o byte da resposta ou None se ela não responder."""
+    fd = os.open(IMPRESSORA, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        os.write(fd, b"\x1b!?")
+        fim = time.time() + espera
+        while time.time() < fim:
+            try:
+                r = os.read(fd, 64)
+            except BlockingIOError:
+                r = b""
+            if r:
+                return r[-1]
+            time.sleep(0.05)
+        return None
+    finally:
+        os.close(fd)
+
+
+def descrever_estado(b):
+    if b is None:
+        return "A impressora não respondeu; talvez este modelo não informe o estado."
+    nomes = [n for bit, n in ESTADOS.items() if b & bit]
+    return f"Estado 0x{b:02x}: " + (", ".join(nomes) or "pronta, sem erro")
+
+
+def enviar_impressora(dados):
     if not Path(IMPRESSORA).exists():
         raise RuntimeError(f"impressora não encontrada em {IMPRESSORA}")
     # processo separado: sem papel, a escrita pode travar, e o limite de tempo evita parar o bot
@@ -815,6 +875,14 @@ if __name__ == "__main__":
                 print(f'Plano do dia em "{LISTA_HOJE}"' + ("" if existe else " (será criada no primeiro uso)"))
         except Exception as e:
             sys.exit(f"Trello com problema: {e if isinstance(e, RuntimeError) else type(e).__name__}")
+    elif acao == "teste":
+        imprimir_moldura()
+        print(f"Moldura enviada para papel de {PAPEL_MM} mm")
+    elif acao == "status":
+        try:
+            print(descrever_estado(estado_impressora()))
+        except OSError as e:
+            sys.exit(f"Não consegui falar com a impressora: {e.strerror}")
     elif acao == "servico":
         servico(banco)
     else:
