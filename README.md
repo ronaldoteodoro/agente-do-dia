@@ -62,3 +62,12 @@ Depois da impressão automática das 7h, as tarefas do dia, as atrasadas e as ro
 - **Google fora do ar:** usa a última cópia da agenda e avisa no cupom.
 
 Backup: copie `/var/lib/agente-do-dia/agente.db`.
+
+## Testes
+
+Rodam com serviços simulados, sem impressora nem chaves:
+
+    python testes/teste_agente.py
+    python testes/teste_trello.py
+
+O histórico está em `VERSOES.md`.

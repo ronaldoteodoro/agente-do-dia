@@ -1,0 +1,63 @@
+import os, sys, tempfile, http.server, threading
+from datetime import datetime, timedelta
+tmp = tempfile.mkdtemp()
+ICS = b"""BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20261207T123000Z\r\nDTEND:20261207T130000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nSUMMARY:Reuni\xc3\xa3o semanal da equipe de pagamentos\r\nLOCATION:Google Meet\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:2\r\nDTSTART;VALUE=DATE:20261228\r\nDTEND;VALUE=DATE:20261229\r\nSUMMARY:Anivers\xc3\xa1rio da Ana\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:3\r\nSTATUS:CANCELLED\r\nDTSTART:20261228T200000Z\r\nDTEND:20261228T210000Z\r\nSUMMARY:CANCELADO\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"""
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(s): s.send_response(200); s.end_headers(); s.wfile.write(ICS)
+    def log_message(s,*a): pass
+srv = http.server.HTTPServer(("127.0.0.1",0),H); threading.Thread(target=srv.serve_forever,daemon=True).start()
+lp = tmp+"/lp0"; open(lp,"w").close()
+os.environ.update(PASTA_DADOS=tmp, TELEGRAM_CHAT_ID="42", TELEGRAM_TOKEN="x", IMPRESSORA=lp,
+                  GOOGLE_ICAL_URLS=f"http://127.0.0.1:{srv.server_port}/a.ics", NO_PROXY="127.0.0.1")
+sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import agente as a
+relogio=[datetime(2026,12,28,6,59,tzinfo=a.FUSO)]
+a.agora=lambda: relogio[0]
+db=a.abrir_banco()
+env=[]
+a.tg=lambda m,**d: env.append((m,d)) or {}
+def fake(**c):
+    if "tools" not in c: return [{"type":"text","text":"Primeiro compromisso às 09:30. A conta de luz está atrasada."}]
+    T=lambda n,**i:{"type":"tool_use","name":n,"input":i}
+    return [{"type":"text","text":"ok"},
+      T("adicionar_tarefa",titulo="Levar o carro na oficina",data="2026-12-28",hora="14:00"),
+      T("adicionar_tarefa",titulo="Enviar nota fiscal de dezembro",data="2026-12-28",prioridade=True),
+      T("adicionar_tarefa",titulo="Pagar conta de luz",data="2026-12-26"),
+      T("adicionar_tarefa",titulo="Comprar filamento PETG"),
+      T("adicionar_rotina",titulo="Passear com o cachorro",hora="07:30"),
+      T("adicionar_rotina",titulo="Tirar o lixo",dias=[0,3]),
+      T("adicionar_rotina",titulo="SO TERCA",dias=[1]),
+      T("adicionar_tarefa",titulo="ruim",data="2026-13-40"), T("concluir_tarefa",id=999)]
+a.claude=fake; a.CHAVE="k"
+U=lambda t,c=42:{"message":{"chat":{"id":c},"text":t}}
+a.tratar_update(db,U("invasor",7)); assert not env
+a.tratar_update(db,U("um monte de coisa")); print(env[-1][1]["text"]); assert env[-1][1]["text"].count("⚠️")==2
+a.talvez_imprimir(db); assert os.path.getsize(lp)==0            # 06:59 não imprime
+relogio[0]+=timedelta(minutes=1)
+os.rename(lp,lp+"x"); a.talvez_imprimir(db); assert "Não consegui imprimir" in env[-1][1]["text"]
+n=len(env); a.meta(db,"tentativa",0); a.talvez_imprimir(db); assert len(env)==n  # avisa uma vez
+os.rename(lp+"x",lp); a.meta(db,"tentativa",0); a.talvez_imprimir(db)
+raw=open(lp,"rb").read(); assert raw.startswith(b"SIZE 48 mm,") and raw.endswith(b"PRINT 1,1\r\n")
+os.truncate(lp,0); a.meta(db,"tentativa",0); a.talvez_imprimir(db); assert os.path.getsize(lp)==0  # uma vez por dia
+txt=a.como_texto(a.gerar(db)); print("-----\n"+txt+"\n-----")
+assert "SO TERCA" not in txt and "09:30 agenda\nReuni" in txt and "[ ] 07:30\nPassear" in txt
+a.tratar_update(db,{"callback_query":{"id":"1","data":"t3","message":{"message_id":5,"chat":{"id":42}}}})
+assert "luz" not in env[-1][1]["text"]
+for c in ("/hoje","/rotinas","/add x","/imprimir","/ajuda"): a.tratar_update(db,U(c)); print(env[-1][1]["text"][:60].replace("\n","|"))
+def cai(**k): raise a.requests.ConnectionError()
+a.claude=cai; a.tratar_update(db,U("algo")); assert "/add" in env[-1][1]["text"]; assert "Primeiro" not in a.como_texto(a.gerar(db))
+srv.shutdown(); srv.server_close()
+assert "sem atualizar" in a.como_texto(a.gerar(db));
+
+import re
+from PIL import Image
+a.claude=fake
+a.executar(db,"adicionar_tarefa",{"titulo":"Pagar conta de luz","data":"2026-12-26"})
+L=a.gerar(db)+[("texto","linha longa %d 🎉"%i) for i in range(40)]
+pg=a.desenhar(L); d=a.tspl(pg); pos=0; ims=[]
+while pos<len(d):   # decodifica como a impressora faria
+    m=re.compile(rb"SIZE 48 mm,(\d+) mm\r\nGAP 0 mm,0 mm\r\nDENSITY 8\r\nCLS\r\nBITMAP 0,0,48,(\d+),0,").match(d,pos); assert m
+    h=int(m[2]); assert h==int(m[1])*8<=800; b=d[m.end():m.end()+48*h]; ims.append(Image.frombytes("1",(384,h),b))
+    pos=m.end()+48*h; assert d[pos:pos+13]==b"\r\nPRINT 1,1\r\n"; pos+=13
+print("paginas",len(ims)); assert len(ims)>1; W=sum(i.height for i in ims[:2]); o=Image.new("1",(384,W),1); o.paste(ims[0],(0,0)); o.paste(ims[1],(0,ims[0].height)); o.save(tmp+"/cupom.png")
+print("TUDO OK")

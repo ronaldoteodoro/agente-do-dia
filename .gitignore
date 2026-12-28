@@ -1,0 +1,9 @@
+# segredos e dados pessoais
+config.env
+*.db
+*.ics
+dados/
+
+__pycache__/
+venv/
+*.zip
