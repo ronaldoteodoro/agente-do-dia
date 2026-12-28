@@ -1,5 +1,6 @@
 # Versões
 
+- **v9** (28/12/2026): volta a uma linha por tarefa, com checkbox, horário e nome.
 - **v8** (28/12/2026): bobina de 80 mm (`PAPEL_MM`), ajustes para papel contínuo e comandos `agente teste` e `agente status`.
 - **v7** (28/12/2026): cada tarefa em duas linhas, com letra maior (`FONTE_TAREFA`); comando `agente versao`.
 - **v6** (28/12/2026): lista "Fazer Hoje" no Trello depois da impressão das 7h; comando `/planejar`.

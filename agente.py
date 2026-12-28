@@ -28,7 +28,7 @@ import recurring_ical_events
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-VERSAO = "8"
+VERSAO = "9"
 
 E = os.environ.get
 FUSO = ZoneInfo(E("FUSO", "America/Sao_Paulo"))
@@ -328,26 +328,23 @@ def montar_dia(db, dia):
     com_hora = [(e["hora"], e["titulo"], e["local"], False) for e in eventos if e["hora"]]
     com_hora += [(x["hora"], x["titulo"], "", True) for x in [*hoje, *rotinas] if x["hora"]]
 
-    def venceu(t):
-        return f"venceu {t['data'][8:]}/{t['data'][5:7]}" + (f" {t['hora']}" if t["hora"] else "")
-
     return {
         "dia": dia,
         "dia_inteiro": [e["titulo"] for e in eventos if not e["hora"]],
         "horarios": sorted(com_hora, key=lambda x: x[0]),
-        # (o que vai ao lado da checkbox, nome)
-        "rotina": [("sem horário", r["titulo"]) for r in rotinas if not r["hora"]],
-        "tarefas": [("IMPORTANTE" if t["prioridade"] else "sem horário", t["titulo"])
-                    for t in hoje if not t["hora"]],
-        "atrasadas": [(venceu(t), t["titulo"]) for t in abertas if t["data"] and t["data"] < d],
-        "sem_data": [("sem data", t["titulo"]) for t in abertas if not t["data"]],
+        # (o que vai entre a checkbox e o nome, nome)
+        "rotina": [("", r["titulo"]) for r in rotinas if not r["hora"]],
+        "tarefas": [("!" if t["prioridade"] else "", t["titulo"]) for t in hoje if not t["hora"]],
+        "atrasadas": [(f"{t['data'][8:]}/{t['data'][5:7]}", t["titulo"])
+                      for t in abertas if t["data"] and t["data"] < d],
+        "sem_data": [("", t["titulo"]) for t in abertas if not t["data"]],
         "avisos": avisos,
     }
 
 
 def linhas_cupom(r, frase="", col=COLUNAS):
-    """Lista de (estilo, texto). Cada tarefa ocupa duas linhas:
-    "item" traz a checkbox e o horário; "nome" traz o título, em letra maior."""
+    """Lista de (estilo, texto). O estilo "item" é uma tarefa em uma linha só, com três partes
+    separadas por tabulação: checkbox (ou espaço, para só alinhar), horário e nome."""
     out = []
 
     def item(prefixo, texto):
@@ -355,11 +352,14 @@ def linhas_cupom(r, frase="", col=COLUNAS):
                                subsequent_indent=" " * len(prefixo)):
             out.append(("texto", l))
 
+    def tarefa(caixa, ao_lado, titulo):
+        out.append(("item", f"{caixa}\t{ao_lado}\t{' '.join(titulo.split())}"))
+
     def secao(nome, itens):
         if itens:
             out.extend([("texto", ""), ("secao", nome)])
             for ao_lado, titulo in itens:
-                out.extend([("item", "[ ] " + ao_lado), ("nome", titulo)])
+                tarefa("[ ]", ao_lado, titulo)
 
     d = r["dia"]
     out.append(("titulo", DIAS[d.weekday()].upper()))
@@ -369,14 +369,14 @@ def linhas_cupom(r, frase="", col=COLUNAS):
         item("", frase)
     if r["dia_inteiro"]:
         out.extend([("texto", ""), ("secao", "DIA INTEIRO")])
-        out.extend(("nome", x) for x in r["dia_inteiro"])
+        for x in r["dia_inteiro"]:
+            tarefa("", "", x)
     if r["horarios"]:
         out.extend([("texto", ""), ("secao", "HORA MARCADA")])
         for hora, titulo, local, marcavel in r["horarios"]:
-            out.extend([("item", ("[ ] " if marcavel else "") + hora + ("" if marcavel else " agenda")),
-                        ("nome", titulo)])
+            tarefa("[ ]" if marcavel else " ", hora, titulo)
             if local:
-                item("@ ", local)
+                out.append(("local", textwrap.shorten("@ " + local, col - 12, placeholder="...")))
     secao("ROTINA", r["rotina"])
     secao("TAREFAS", r["tarefas"])
     secao("ATRASADAS", r["atrasadas"])
@@ -397,7 +397,8 @@ def linhas_cupom(r, frase="", col=COLUNAS):
 
 
 def como_texto(linhas):
-    return "\n".join(t.center(COLUNAS).rstrip() if e == "titulo" else t for e, t in linhas)
+    return "\n".join(t.center(COLUNAS).rstrip() if e == "titulo" else
+                     " ".join(x for x in t.split("\t") if x.strip()) for e, t in linhas)
 
 
 def gerar(db):
@@ -408,7 +409,7 @@ def gerar(db):
 def desenhar(linhas):
     """Desenha o cupom em páginas, sem cortar linhas ao meio. A última já inclui o avanço."""
     larg = LARGURA_MM * PONTOS_MM
-    letra = int(FONTE_TAREFA * ESCALA)
+    letra = int(FONTE_TAREFA * (1 if LARGO else 0.75))
     corpo = int(larg / COLUNAS / 0.602)  # largura de um caractere da DejaVu Sans Mono
 
     def fonte_de(nome, tam):
@@ -418,9 +419,10 @@ def desenhar(linhas):
               "secao": fonte_de("DejaVuSans-Bold", int(24 * ESCALA)),
               "item": fonte_de("DejaVuSans-Bold", letra),
               "nome": fonte_de("DejaVuSans", letra),
+              "local": fonte_de("DejaVuSansMono", corpo),
               "texto": fonte_de("DejaVuSansMono", corpo)}
 
-    def quebrar(texto, fonte):
+    def quebrar(texto, fonte, larg):
         """Quebra pela largura real em pontos, partindo palavras que não cabem sozinhas."""
         saida, atual = [], ""
         for palavra in texto.split():
@@ -445,40 +447,46 @@ def desenhar(linhas):
         if img:
             paginas.append(img.crop((0, 0, larg, -(-y // PONTOS_MM) * PONTOS_MM)))
 
-    prontas = []
-    for estilo, t in linhas:
+    lado = int(letra * 0.85)
+    recuo = 0  # onde começa o nome da última tarefa
+    for i, (estilo, t) in enumerate(linhas):
         # emojis não existem na fonte
         t = "".join(c for c in t if unicodedata.category(c) not in ("So", "Cs", "Cn", "Cf")
-                    and c != "\ufe0f").rstrip()
-        prontas += [(estilo, x) for x in quebrar(t, fontes[estilo])] if estilo == "nome" else [(estilo, t)]
-    for i, (estilo, t) in enumerate(prontas):
+                    and c != "\ufe0f").rstrip(" ")
         fonte = fontes[estilo]
         altura = int(fonte.size * 1.25)
-        seguinte = prontas[i + 1][0] if i + 1 < len(prontas) else ""
-        local = seguinte == "texto" and prontas[i + 1][1].startswith("@ ")
-        if (estilo == "nome" and seguinte != "nome" and not local) or \
-                (estilo == "texto" and t and seguinte == "item"):
-            altura += 10  # respiro entre tarefas
-        if estilo == "secao":
-            altura += 10
-        if img is None or y + altura > maximo:
-            fechar()
-            img, y = Image.new("1", (larg, maximo), 1), 0
-            d = ImageDraw.Draw(img)
-            d.fontmode = "1"  # sem suavização: a térmica só tem preto e branco
-        x = (larg - d.textlength(t, font=fonte)) / 2 if estilo == "titulo" else 0
-        if estilo == "secao":
-            d.line((0, y + int(32 * ESCALA), larg, y + int(32 * ESCALA)), fill=0, width=3)
-        if estilo == "item" and t.startswith("[ ]"):
-            lado = int(letra * 0.85)
-            topo = y + int(letra * 0.18)
-            d.rectangle((1, topo, 1 + lado, topo + lado), outline=0, width=3)
-            t, x = t[4:], lado + 14
-        if t and set(t) == {"_"}:
-            d.line((0, y + altura - 3, larg, y + altura - 3), fill=0, width=2)
-        else:
-            d.text((x, y), t, font=fonte, fill=0)
-        y += altura
+        partes = [t]
+        if estilo == "item":
+            caixa, ao_lado, nome = t.split("\t")
+            depois_caixa = lado + 12 if caixa else 0
+            recuo = depois_caixa + (int(fonte.getlength(ao_lado)) + 12 if ao_lado else 0)
+            partes = quebrar(nome, fontes["nome"], larg - recuo)  # nome longo continua alinhado
+        for n, parte in enumerate(partes):
+            ultima = n == len(partes) - 1
+            seguinte = linhas[i + 1][0] if i + 1 < len(linhas) else ""
+            # respiro entre tarefas e depois do título da seção
+            passo = altura + (10 if estilo == "secao" or
+                              (estilo in ("item", "local") and ultima and seguinte != "local") else 0)
+            if img is None or y + passo > maximo:
+                fechar()
+                img, y = Image.new("1", (larg, maximo), 1), 0
+                d = ImageDraw.Draw(img)
+                d.fontmode = "1"  # sem suavização: a térmica só tem preto e branco
+            if estilo == "item":
+                if n == 0:
+                    if caixa.strip():
+                        topo = y + int(letra * 0.18)
+                        d.rectangle((1, topo, 1 + lado, topo + lado), outline=0, width=3)
+                    d.text((depois_caixa, y), ao_lado, font=fonte, fill=0)
+                d.text((recuo, y), parte, font=fontes["nome"], fill=0)
+            elif parte and set(parte) == {"_"}:
+                d.line((0, y + altura - 3, larg, y + altura - 3), fill=0, width=2)
+            else:
+                x = {"titulo": (larg - d.textlength(parte, font=fonte)) / 2, "local": recuo}.get(estilo, 0)
+                d.text((x, y), parte, font=fonte, fill=0)
+            if estilo == "secao":
+                d.line((0, y + int(32 * ESCALA), larg, y + int(32 * ESCALA)), fill=0, width=3)
+            y += passo
     fechar()
     return paginas[:-1] + [com_avanco(paginas[-1])]
 

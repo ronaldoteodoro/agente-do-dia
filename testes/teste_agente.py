@@ -40,7 +40,7 @@ os.rename(lp+"x",lp); a.meta(db,"tentativa",0); a.talvez_imprimir(db)
 raw=open(lp,"rb").read(); assert raw.startswith(b"GAP 0 mm,0 mm\r\nSET TEAR OFF\r\nSIZE %d mm," % a.LARGURA_MM) and raw.endswith(b"PRINT 1,1\r\n")
 os.truncate(lp,0); a.meta(db,"tentativa",0); a.talvez_imprimir(db); assert os.path.getsize(lp)==0  # uma vez por dia
 txt=a.como_texto(a.gerar(db)); print("-----\n"+txt+"\n-----")
-assert "SO TERCA" not in txt and "09:30 agenda\nReuni" in txt and "[ ] 07:30\nPassear" in txt
+assert "SO TERCA" not in txt and "\n09:30 Reuni" in txt and "[ ] 07:30 Passear" in txt and "[ ] 26/12 Pagar" in txt
 a.tratar_update(db,{"callback_query":{"id":"1","data":"t3","message":{"message_id":5,"chat":{"id":42}}}})
 assert "luz" not in env[-1][1]["text"]
 for c in ("/hoje","/rotinas","/add x","/imprimir","/ajuda"): a.tratar_update(db,U(c)); print(env[-1][1]["text"][:60].replace("\n","|"))
