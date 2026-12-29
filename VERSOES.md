@@ -1,5 +1,6 @@
 # Versões
 
+- **v11** (29/12/2026): impressora de cupom ESC/POS, como a Goldensky GS-JP58H, além da AYIN (`IMPRESSORA_TIPO`).
 - **v10** (28/12/2026): páginas de comprimento fixo, para a impressora não procurar o fim da etiqueta; aviso no Telegram quando ela acusa erro.
 - **v9** (28/12/2026): volta a uma linha por tarefa, com checkbox, horário e nome.
 - **v8** (28/12/2026): bobina de 80 mm (`PAPEL_MM`), ajustes para papel contínuo e comandos `agente teste` e `agente status`.

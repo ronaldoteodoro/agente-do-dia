@@ -30,7 +30,8 @@ Edite `/opt/agente-do-dia/config.env`:
 - **Telegram:** crie um bot com o @BotFather e cole o token.
 - **Claude:** cole uma chave de API.
 - **Google Agenda:** no computador, abra as configurações da agenda, procure "Integrar agenda" e copie o "Endereço secreto no formato iCal". Quem tiver esse endereço lê sua agenda, então trate-o como senha.
-- **Papel:** bobina contínua de 58 ou 80 mm, em `PAPEL_MM`. Ajuste `MARGEM_MM` se sair deslocado e `DENSIDADE` se sair claro ou escuro.
+- **Impressora:** `IMPRESSORA_TIPO=escpos` para impressora de cupom (Goldensky GS-JP58H) ou `tspl` para etiqueta (AYIN AE240-BT).
+- **Papel:** bobina contínua de 58 ou 80 mm, em `PAPEL_MM`. Na de etiqueta, `MARGEM_MM` corrige o deslocamento e `DENSIDADE`, o contraste.
 
 Reinicie, mande "oi" ao bot e copie o número que ele responder para `TELEGRAM_CHAT_ID`. Reinicie de novo. Depois disso, o bot ignora qualquer outra pessoa.
 
@@ -70,6 +71,7 @@ Backup: copie `/var/lib/agente-do-dia/agente.db`.
 Rodam com serviços simulados, sem impressora nem chaves:
 
     python testes/teste_agente.py
+    IMPRESSORA_TIPO=tspl PAPEL_MM=80 python testes/teste_agente.py
     python testes/teste_trello.py
 
 O histórico está em `VERSOES.md`.

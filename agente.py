@@ -29,7 +29,7 @@ import recurring_ical_events
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-VERSAO = "10"
+VERSAO = "11"
 
 E = os.environ.get
 FUSO = ZoneInfo(E("FUSO", "America/Sao_Paulo"))
@@ -40,6 +40,7 @@ CHAVE = E("ANTHROPIC_API_KEY", "")
 MODELO = E("MODELO", "claude-haiku-5-5")
 AGENDAS = E("GOOGLE_ICAL_URLS", "").split()
 IMPRESSORA = E("IMPRESSORA", "/dev/usb/lp0")
+TSPL = E("IMPRESSORA_TIPO", "escpos").lower() == "tspl"  # tspl: etiqueta; escpos: cupom
 PONTOS_MM = 8  # 203 dpi
 PAPEL_MM = int(E("PAPEL_MM", "58"))   # largura da bobina: 58 ou 80
 LARGURA_MM = PAPEL_MM - (10 if PAPEL_MM < 80 else 8)  # área impressa: 48 ou 72 mm
@@ -410,7 +411,7 @@ def gerar(db):
 
 
 def desenhar(linhas):
-    """Desenha o cupom em páginas de comprimento fixo, sem cortar linhas ao meio."""
+    """Desenha o cupom em páginas, sem cortar linhas ao meio. Em TSPL, todas têm o mesmo comprimento."""
     larg = LARGURA_MM * PONTOS_MM
     letra = int(FONTE_TAREFA * (1 if LARGO else 0.75))
     corpo = int(larg / COLUNAS / 0.602)  # largura de um caractere da DejaVu Sans Mono
@@ -448,7 +449,7 @@ def desenhar(linhas):
 
     def fechar():
         if img:
-            paginas.append(img)
+            paginas.append(img if TSPL else img.crop((0, 0, larg, y)))
 
     lado = int(letra * 0.85)
     recuo = 0  # onde começa o nome da última tarefa
@@ -491,7 +492,7 @@ def desenhar(linhas):
                 d.line((0, y + int(32 * ESCALA), larg, y + int(32 * ESCALA)), fill=0, width=3)
             y += passo
     fechar()
-    if not paginas or maximo - y < AVANCO_MM * PONTOS_MM:
+    if TSPL and maximo - y < AVANCO_MM * PONTOS_MM:
         paginas.append(Image.new("1", (larg, maximo), 1))  # sobra para rasgar depois da serrilha
     return paginas
 
@@ -511,31 +512,47 @@ def tspl(paginas):
     return dados
 
 
+def escpos(paginas):
+    """Converte as imagens para ESC/POS, em faixas curtas (GS v 0). Aqui, bit 1 é preto."""
+    dados = b"\x1b@"
+    for img in paginas:
+        larg, alt = img.size
+        for y in range(0, alt, 128):
+            faixa = img.crop((0, y, larg, min(y + 128, alt)))
+            dados += b"\x1dv0\x00" + (larg // 8).to_bytes(2, "little") + faixa.height.to_bytes(2, "little")
+            dados += bytes(b ^ 0xFF for b in faixa.tobytes())
+    pontos = AVANCO_MM * PONTOS_MM
+    while pontos > 0:  # ESC J avança no máximo 255 pontos por vez
+        dados += b"\x1bJ" + bytes([min(pontos, 255)])
+        pontos -= 255
+    return dados
+
+
+def converter(paginas):
+    return tspl(paginas) if TSPL else escpos(paginas)
+
+
 def imprimir(linhas):
     """Devolve um aviso se a impressora acusar erro depois de receber tudo, ou vazio."""
-    return enviar_impressora(tspl(desenhar(linhas)))
+    return enviar_impressora(converter(desenhar(linhas)))
 
 
 def imprimir_moldura():
     larg, alt = LARGURA_MM * PONTOS_MM, 40 * PONTOS_MM
-    img = Image.new("1", (larg, PAGINA_MM * PONTOS_MM), 1)
+    img = Image.new("1", (larg, PAGINA_MM * PONTOS_MM if TSPL else alt), 1)
     d = ImageDraw.Draw(img)
     d.fontmode = "1"
     d.rectangle((0, 0, larg - 1, alt - 1), outline=0, width=4)
     d.text((24, 40), f"PAPEL {PAPEL_MM} mm", font=ImageFont.truetype(FONTES + "DejaVuSans-Bold.ttf", 44), fill=0)
     d.text((24, 120), f"área impressa: {LARGURA_MM} mm", font=ImageFont.truetype(FONTES + "DejaVuSans.ttf", 28), fill=0)
-    return enviar_impressora(tspl([img]))
+    return enviar_impressora(converter([img]))
 
 
-ESTADOS = {0x01: "tampa aberta", 0x02: "papel preso ou fim da etiqueta não encontrado", 0x04: "sem papel",
-           0x08: "sem ribbon", 0x10: "em pausa", 0x20: "imprimindo", 0x80: "outro erro"}
-
-
-def estado_impressora(espera=2):
-    """Pergunta o estado em TSPL (ESC ! ?). Devolve o byte da resposta ou None se ela não responder."""
+def perguntar(comando, espera=2):
+    """Manda uma consulta à impressora e devolve o último byte da resposta, ou None se não houver."""
     fd = os.open(IMPRESSORA, os.O_RDWR | os.O_NONBLOCK)
     try:
-        os.write(fd, b"\x1b!?")
+        os.write(fd, comando)
         fim = time.time() + espera
         while time.time() < fim:
             try:
@@ -550,28 +567,43 @@ def estado_impressora(espera=2):
         os.close(fd)
 
 
-def descrever_estado(b):
-    if b is None:
-        return "A impressora não respondeu; talvez este modelo não informe o estado."
-    nomes = [n for bit, n in ESTADOS.items() if b & bit]
-    return f"Estado 0x{b:02x}: " + (", ".join(nomes) or "pronta, sem erro")
+ESTADOS_TSPL = {0x01: "tampa aberta", 0x02: "papel preso ou fim da etiqueta não encontrado",
+                0x04: "sem papel", 0x80: "erro na impressora"}
+
+
+def estado_impressora():
+    """Devolve (erros, ocupada). erros é None quando a impressora não responde."""
+    if TSPL:
+        b = perguntar(b"\x1b!?")  # ESC ! ?
+        if b is None:
+            return None, False
+        return [n for bit, n in ESTADOS_TSPL.items() if b & bit], bool(b & 0x20)
+    erros = []
+    # DLE EOT 2 (motivo de estar parada) e DLE EOT 4 (sensor de papel)
+    for n, nomes in ((2, {0x04: "tampa aberta", 0x20: "sem papel", 0x40: "erro na impressora"}),
+                     (4, {0x60: "sem papel"})):
+        b = perguntar(bytes([0x10, 0x04, n]))
+        if b is None or b & 0x93 != 0x12:  # bits fixos do padrão; fora disso, não é resposta de estado
+            return None, False
+        erros += [nome for bit, nome in nomes.items() if b & bit and nome not in erros]
+    return erros, False
 
 
 def erro_impressora(esperar_fim=False):
     """Erro que exige ação (tampa, papel, etiqueta) ou vazio. Sem resposta, supõe que está tudo bem."""
     if not stat.S_ISCHR(os.stat(IMPRESSORA).st_mode):
         return ""
-    b = None
+    erros = None
     for _ in range(20 if esperar_fim else 1):
         if esperar_fim:
-            time.sleep(1)
+            time.sleep(1 if TSPL else 3)
         try:
-            b = estado_impressora()
+            erros, ocupada = estado_impressora()
         except OSError:
             continue
-        if b is None or not b & 0x20:  # 0x20: ainda imprimindo
+        if not ocupada:
             break
-    return descrever_estado(b) if b and b & 0x87 else ""
+    return "Impressora: " + ", ".join(erros) if erros else ""
 
 
 def enviar_impressora(dados):
@@ -919,7 +951,10 @@ if __name__ == "__main__":
             sys.exit(f"Não imprimi: {e}")
     elif acao == "status":
         try:
-            print(descrever_estado(estado_impressora()))
+            erros, ocupada = estado_impressora()
+            print("Tipo:", "TSPL (etiqueta)" if TSPL else "ESC/POS (cupom)", f"| papel: {PAPEL_MM} mm")
+            print("Estado:", "sem resposta; talvez este modelo não informe" if erros is None else
+                  ", ".join(erros) or ("imprimindo" if ocupada else "pronta, sem erro"))
         except OSError as e:
             sys.exit(f"Não consegui falar com a impressora: {e.strerror}")
     elif acao == "servico":
