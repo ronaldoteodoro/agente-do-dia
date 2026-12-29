@@ -1,5 +1,6 @@
 # Versões
 
+- **v13** (29/12/2026): todas as linhas divisórias pontilhadas, inclusive as dos títulos.
 - **v12** (29/12/2026): linhas de NOTAS tracejadas e mais grossas, sem falhas na impressora de cupom.
 - **v11** (29/12/2026): impressora de cupom ESC/POS, como a Goldensky GS-JP58H, além da AYIN (`IMPRESSORA_TIPO`).
 - **v10** (28/12/2026): páginas de comprimento fixo, para a impressora não procurar o fim da etiqueta; aviso no Telegram quando ela acusa erro.

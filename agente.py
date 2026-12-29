@@ -29,7 +29,7 @@ import recurring_ical_events
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-VERSAO = "12"
+VERSAO = "13"
 
 E = os.environ.get
 FUSO = ZoneInfo(E("FUSO", "America/Sao_Paulo"))
@@ -451,6 +451,11 @@ def desenhar(linhas):
         if img:
             paginas.append(img if TSPL else img.crop((0, 0, larg, y)))
 
+    def pontilhar(d, y):
+        """Divisória pontilhada: uma linha cheia aciona todos os pontos de uma vez e pode sair falhada."""
+        for x in range(0, larg, 8):
+            d.rectangle((x, y, x + 3, y + 2), fill=0)
+
     lado = int(letra * 0.85)
     recuo = 0  # onde começa o nome da última tarefa
     for i, (estilo, t) in enumerate(linhas):
@@ -484,14 +489,12 @@ def desenhar(linhas):
                     d.text((depois_caixa, y), ao_lado, font=fonte, fill=0)
                 d.text((recuo, y), parte, font=fontes["nome"], fill=0)
             elif parte and set(parte) == {"_"}:
-                # tracejada: uma linha cheia aciona todos os pontos de uma vez e sai falhada em impressora pequena
-                for x in range(0, larg, 12):
-                    d.rectangle((x, y + altura - 5, x + 5, y + altura - 3), fill=0)
+                pontilhar(d, y + altura - 5)
             else:
                 x = {"titulo": (larg - d.textlength(parte, font=fonte)) / 2, "local": recuo}.get(estilo, 0)
                 d.text((x, y), parte, font=fonte, fill=0)
             if estilo == "secao":
-                d.line((0, y + int(32 * ESCALA), larg, y + int(32 * ESCALA)), fill=0, width=3)
+                pontilhar(d, y + int(32 * ESCALA) - 1)
             y += passo
     fechar()
     if TSPL and maximo - y < AVANCO_MM * PONTOS_MM:
