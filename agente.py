@@ -29,7 +29,7 @@ import recurring_ical_events
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-VERSAO = "11"
+VERSAO = "12"
 
 E = os.environ.get
 FUSO = ZoneInfo(E("FUSO", "America/Sao_Paulo"))
@@ -484,7 +484,9 @@ def desenhar(linhas):
                     d.text((depois_caixa, y), ao_lado, font=fonte, fill=0)
                 d.text((recuo, y), parte, font=fontes["nome"], fill=0)
             elif parte and set(parte) == {"_"}:
-                d.line((0, y + altura - 3, larg, y + altura - 3), fill=0, width=2)
+                # tracejada: uma linha cheia aciona todos os pontos de uma vez e sai falhada em impressora pequena
+                for x in range(0, larg, 12):
+                    d.rectangle((x, y + altura - 5, x + 5, y + altura - 3), fill=0)
             else:
                 x = {"titulo": (larg - d.textlength(parte, font=fonte)) / 2, "local": recuo}.get(estilo, 0)
                 d.text((x, y), parte, font=fonte, fill=0)
@@ -517,8 +519,15 @@ def escpos(paginas):
     dados = b"\x1b@"
     for img in paginas:
         larg, alt = img.size
-        for y in range(0, alt, 128):
-            faixa = img.crop((0, y, larg, min(y + 128, alt)))
+        bruto, passo, y = img.tobytes(), larg // 8, 0
+        while y < alt:
+            fim = min(y + 128, alt)
+            if fim < alt:  # termina a faixa numa linha em branco, para a pausa não falhar o desenho
+                vazia = b"\xff" * passo
+                fim = next((k for k in range(fim, y + 32, -1)
+                            if bruto[(k - 1) * passo:k * passo] == vazia), fim)
+            faixa = img.crop((0, y, larg, fim))
+            y = fim
             dados += b"\x1dv0\x00" + (larg // 8).to_bytes(2, "little") + faixa.height.to_bytes(2, "little")
             dados += bytes(b ^ 0xFF for b in faixa.tobytes())
     pontos = AVANCO_MM * PONTOS_MM
